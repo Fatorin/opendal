@@ -310,6 +310,18 @@ fn generate_metadata(workspace_dir: &Path) -> Result<()> {
         rendered,
     )?;
 
+    env.add_template(
+        "checksum_public_cs",
+        include_str!("dotnet/checksum_public_cs.j2"),
+    )?;
+    let rendered = env.get_template("checksum_public_cs")?.render(context! {
+        algorithms => Serde(checksum::CHECKSUM_ALGORITHMS),
+    })?;
+    write_rendered(
+        &workspace_dir.join("bindings/dotnet/OpenDAL/Checksum.cs"),
+        rendered,
+    )?;
+
     Ok(())
 }
 
@@ -327,7 +339,7 @@ fn metadata_accessor(accessor: metadata::MetadataAccessor) -> Result<MetadataFie
         camel: "checksum".to_string(),
         is_mode: false,
         doc: accessor.doc,
-        doc_xml: "Gets the full-file checksum algorithm and raw digest bytes, or <see langword=\"null\"/> when the service did not report one. Algorithm names are crc32c, crc64nvme, crc64ecma, md5, sha1, and sha256. The digest is not a hex or base64 string; CRC bytes are big-endian.".to_string(),
+        doc_xml: "Gets the full-file checksum, or <see langword=\"null\"/> when the service did not report one.".to_string(),
         parts: [
             ("has_value", "HasValue", "u8", "byte"),
             ("algorithm", "Algorithm", "*mut c_char", "IntPtr"),
@@ -345,10 +357,10 @@ fn metadata_accessor(accessor: metadata::MetadataAccessor) -> Result<MetadataFie
         rs_bind: "(checksum_has_value, checksum_algorithm, checksum_value, checksum_len)".to_string(),
         rs_from: "crate::checksum::into_parts(metadata.checksum())".to_string(),
         rs_release: "crate::checksum::release_parts(&mut metadata.checksum_algorithm, &mut metadata.checksum_value, &mut metadata.checksum_len);".to_string(),
-        cs_type: "(string Algorithm, byte[] Value)?".to_string(),
-        cs_read: "ChecksumHasValue != 0 ? (Utilities.ReadUtf8(ChecksumAlgorithm), Utilities.ReadBytes(ChecksumValue, ChecksumLen)) : null".to_string(),
+        cs_type: "Checksum?".to_string(),
+        cs_read: "ChecksumHasValue != 0 ? new Checksum(Utilities.ReadUtf8(ChecksumAlgorithm), Utilities.ReadBytes(ChecksumValue, ChecksumLen)) : null".to_string(),
         rs_rebuild: "if let Some(value) = unsafe { crate::checksum::borrowed_parts(\n            self.checksum_has_value,\n            self.checksum_algorithm,\n            self.checksum_value,\n            self.checksum_len,\n        ) }? {\n            builder.checksum(value);\n        }".to_string(),
-        cs_write: "if (metadata.Checksum is { } checksum)\n        {\n            native.ChecksumHasValue = 1;\n            native.ChecksumAlgorithm = writer.String(checksum.Algorithm);\n            (native.ChecksumValue, native.ChecksumLen) = writer.Bytes(checksum.Value);\n        }".to_string(),
+        cs_write: "if (metadata.Checksum is { } checksum)\n        {\n            native.ChecksumHasValue = 1;\n            native.ChecksumAlgorithm = writer.String(checksum.Algorithm);\n            (native.ChecksumValue, native.ChecksumLen) = writer.Bytes(checksum.Value.Span);\n        }".to_string(),
     })
 }
 

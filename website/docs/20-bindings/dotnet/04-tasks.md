@@ -168,13 +168,14 @@ using OpenDAL.Options;
 var meta = op.Stat("path/to/file", new StatOptions { Checksum = true });
 if (meta.Checksum is { } checksum)
 {
-    Console.WriteLine($"{checksum.Algorithm}: {Convert.ToHexString(checksum.Value)}");
+    Console.WriteLine($"{checksum.Algorithm}: {Convert.ToHexString(checksum.Value.Span)}");
 }
 ```
 
 `Checksum` is `null` when the service does not report a full-file digest.
-Its algorithm names are `crc32c`, `crc64nvme`, `crc64ecma`, `md5`, `sha1`,
-and `sha256`. `Value` holds raw digest bytes, with CRCs in big-endian order.
+`Algorithm` is one of `crc32c`, `crc64nvme`, `crc64ecma`, `md5`, `sha1`, and
+`sha256`. `Value` is a read-only view of the raw digest bytes, with CRCs in
+big-endian order.
 Requesting metadata does not verify the object's contents.
 
 ## List a directory

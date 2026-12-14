@@ -57,9 +57,9 @@ public sealed class ChecksumMetadataTest
             Marshal.FreeHGlobal(digestPtr);
         }
 
-        var checksum = Assert.IsType<(string Algorithm, byte[] Value)>(metadata.Checksum);
+        var checksum = Assert.IsType<Checksum>(metadata.Checksum);
         Assert.Equal(algorithm, checksum.Algorithm);
-        Assert.Equal(expected, checksum.Value);
+        Assert.Equal(expected, checksum.Value.ToArray());
 
         var counter = new NativeOptionsWriter(null, 0);
         OpenDALMetadata.From(metadata, ref counter);
@@ -71,7 +71,6 @@ public sealed class ChecksumMetadataTest
             var writer = new NativeOptionsWriter((byte*)buffer, counter.RequiredCapacity);
             var native = OpenDALMetadata.From(metadata, ref writer);
             Assert.False(writer.Overflowed);
-            checksum.Value[0] = 255;
             roundtrip = native.ToMetadata();
         }
         finally
@@ -79,9 +78,9 @@ public sealed class ChecksumMetadataTest
             NativeMemory.Free(buffer);
         }
 
-        var copied = Assert.IsType<(string Algorithm, byte[] Value)>(roundtrip.Checksum);
+        var copied = Assert.IsType<Checksum>(roundtrip.Checksum);
         Assert.Equal(algorithm, copied.Algorithm);
-        Assert.Equal(expected, copied.Value);
+        Assert.Equal(expected, copied.Value.ToArray());
         Assert.Equal(42UL, roundtrip.ContentLength);
     }
 

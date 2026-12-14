@@ -33,14 +33,22 @@ const ALGORITHMS: &[(&str, ChecksumAlgo)] = &[
     ("sha256", ChecksumAlgo::Sha256),
 ];
 
+/// Split a checksum into owned FFI parts.
+///
+/// A checksum whose algorithm has no binding name is reported as absent,
+/// because core `ChecksumAlgo` is `#[non_exhaustive]` and a panic here would
+/// abort the process from inside an `extern "C"` call.
 pub(crate) fn into_parts(value: Option<Checksum>) -> (u8, *mut c_char, *mut u8, usize) {
+    let absent = (0, std::ptr::null_mut(), std::ptr::null_mut(), 0);
     let Some(value) = value else {
-        return (0, std::ptr::null_mut(), std::ptr::null_mut(), 0);
+        return absent;
     };
-    let name = ALGORITHMS
+    let Some(name) = ALGORITHMS
         .iter()
         .find_map(|&(name, algo)| (algo == value.algo).then_some(name))
-        .expect("the generator maps every core checksum algorithm");
+    else {
+        return absent;
+    };
     let len = value.value.len();
     let bytes = if len == 0 {
         std::ptr::null_mut()

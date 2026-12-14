@@ -2,11 +2,12 @@
 
 ## Full-file checksum metadata
 
-`Metadata.Checksum` returns an optional `(string Algorithm, byte[] Value)`
-tuple. `Algorithm` uses the names `crc32c`, `crc64nvme`, `crc64ecma`, `md5`,
-`sha1`, and `sha256`. `Value` contains raw digest bytes, with big-endian CRCs.
-Use `StatOptions.Checksum = true` to request a checksum from the service.
-The tuple is `null` when the service does not report a full-file checksum.
+`Metadata.Checksum` returns an optional `Checksum`. `Checksum.Algorithm` uses
+the names `crc32c`, `crc64nvme`, `crc64ecma`, `md5`, `sha1`, and `sha256`.
+`Checksum.Value` is a read-only view of the raw digest bytes, with big-endian
+CRCs. Use `StatOptions.Checksum = true` to request a checksum from the
+service. `Metadata.Checksum` is `null` when the service does not report a
+full-file checksum.
 
 Rebuild and deploy the managed assembly and native library together: the
 native metadata payload now includes checksum fields.

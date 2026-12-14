@@ -77,7 +77,7 @@ internal struct OpenDALMetadata
             Utilities.ReadNullableUtf8(ContentDisposition),
             Utilities.ReadNullableUtf8(Version),
             UserMetadataHasValue != 0 ? Utilities.ReadStringPairs(UserMetadataKeys, UserMetadataValues, UserMetadataLen, StringComparer.Ordinal) : null,
-            ChecksumHasValue != 0 ? (Utilities.ReadUtf8(ChecksumAlgorithm), Utilities.ReadBytes(ChecksumValue, ChecksumLen)) : null
+            ChecksumHasValue != 0 ? new Checksum(Utilities.ReadUtf8(ChecksumAlgorithm), Utilities.ReadBytes(ChecksumValue, ChecksumLen)) : null
         );
     }
 
@@ -114,7 +114,7 @@ internal struct OpenDALMetadata
         {
             native.ChecksumHasValue = 1;
             native.ChecksumAlgorithm = writer.String(checksum.Algorithm);
-            (native.ChecksumValue, native.ChecksumLen) = writer.Bytes(checksum.Value);
+            (native.ChecksumValue, native.ChecksumLen) = writer.Bytes(checksum.Value.Span);
         }
         return native;
     }
