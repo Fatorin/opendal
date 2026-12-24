@@ -62,6 +62,17 @@ For sequential reads, leave `ReadOptions.Chunk` unset. The layer acquires
 quota as it delivers bytes and can stream ranges larger than `Burst`.
 See the [core throttle migration](https://github.com/apache/opendal/blob/main/core/core/src/docs/upgrade.md#throttlelayer-read-admission).
 
+## Cancellation
+
+Canceling a `CancellationToken` now stops the native operation, including its
+retries and any further requests. It used to stop only the `await`, and the
+operation went on in the background. A request that is already being sent can
+still take effect, so the outcome of a canceled write remains unknown.
+
+`OperationCanceledException.CancellationToken` is now the token that you passed.
+After a canceled `ReadAsync`, an `OperatorInputStream` stays usable and the next
+read continues at the same position.
+
 ## Native Alluxio service removal
 
 The .NET binding removes `OpenDAL.ServiceConfig.AlluxioServiceConfig` and

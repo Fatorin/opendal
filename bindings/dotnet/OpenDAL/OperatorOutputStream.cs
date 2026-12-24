@@ -208,7 +208,7 @@ public sealed class OperatorOutputStream : Stream
     }
 
     /// <inheritdoc cref="Complete" />
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     public async Task CompleteAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfNotWritable();

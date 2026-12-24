@@ -74,6 +74,18 @@ Common codes include `NotFound`, `PermissionDenied`, `AlreadyExists`,
 `ConditionNotMatch`, `RateLimited`, and `Unsupported`. Unknown native codes are
 normalized to `ErrorCode.Unexpected`.
 
+## Cancellation
+
+Every `…Async` method accepts a `CancellationToken`. Canceling it stops the
+operation, including its retries and any further requests. The `await` then throws
+`OperationCanceledException`.
+
+A request that is already being sent can still take effect, so treat the outcome
+of a canceled write, copy, or delete as unknown. A write without
+`WriteOptions.Chunk` is usually a single request, and the HTTP client can finish
+sending it in the background. A write with `WriteOptions.Chunk` stops between its
+requests, but can leave an unfinished upload behind.
+
 ## Capability checks {#capability-checks}
 
 Not every service supports every operation. Query what a backend can do through

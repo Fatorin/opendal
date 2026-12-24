@@ -639,6 +639,13 @@ internal partial class NativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static partial void executor_free(IntPtr executor);
 
+    [LibraryImport(__DllName, EntryPoint = "operation_cancel")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial void operation_cancel(
+        long context,
+        delegate* unmanaged[Cdecl]<long, void> callback
+    );
+
     #endregion
 
     #region Result Release

@@ -21,10 +21,14 @@ namespace OpenDAL;
 
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 internal static class AsyncStateRegistry
 {
-    private static long nextAsyncStateId;
+    // Native code finds the operation to cancel by this id. Another copy of this
+    // assembly can share the native library, so do not start at the same value.
+    private static long nextAsyncStateId = Random.Shared.NextInt64();
     private static readonly ConcurrentDictionary<long, object> AsyncStates = new();
 
     public static long Register<T>(out AsyncState<T> state)
@@ -63,11 +67,35 @@ internal static class AsyncStateRegistry
         state = value as TState;
         return state is not null;
     }
+
+    /// <summary>
+    /// Requests that a native operation stops. Its state stays registered until a
+    /// native callback reports that the operation finished or stopped.
+    /// </summary>
+    public static unsafe void Cancel(long context)
+    {
+        NativeMethods.operation_cancel(context, &OnOperationCanceled);
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void OnOperationCanceled(long context)
+    {
+        if (TryTake<IAsyncState>(context, out var state))
+        {
+            state.SetCanceled();
+        }
+    }
 }
 
-internal sealed class AsyncState<T>
+internal interface IAsyncState
+{
+    void SetCanceled();
+}
+
+internal sealed class AsyncState<T> : IAsyncState
 {
     private readonly object cancellationSync = new();
+    private CancellationToken cancellationToken;
     private CancellationTokenRegistration cancellationRegistration;
     private bool cancellationDisposed;
 
@@ -82,12 +110,10 @@ internal sealed class AsyncState<T>
             return;
         }
 
-        var registration = cancellationToken.Register(static value =>
-        {
-            var current = (AsyncState<T>)value!;
-            AsyncStateRegistry.Unregister(current.Context);
-            current.Completion.TrySetCanceled();
-        }, this);
+        this.cancellationToken = cancellationToken;
+        var registration = cancellationToken.Register(
+            static value => AsyncStateRegistry.Cancel(((AsyncState<T>)value!).Context),
+            this);
 
         var disposeNow = false;
         lock (cancellationSync)
@@ -124,5 +150,11 @@ internal sealed class AsyncState<T>
         }
 
         registration.Dispose();
+    }
+
+    public void SetCanceled()
+    {
+        DisposeCancellation();
+        Completion.TrySetCanceled(cancellationToken);
     }
 }

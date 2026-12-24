@@ -575,7 +575,7 @@ fn operator_delete_with_options_async_inner(
     let options = read_options(options)?;
 
     let op = handle.operator();
-    executor.spawn(async move {
+    executor.spawn_operation(context, async move {
         let result = op
             .delete_options(&path, options)
             .await
@@ -655,7 +655,7 @@ fn operator_create_dir_async_inner(
     let callback = require_callback(callback)?;
 
     let op = handle.operator();
-    executor.spawn(async move {
+    executor.spawn_operation(context, async move {
         let result = op
             .create_dir(&path)
             .await
@@ -763,7 +763,7 @@ fn operator_copy_with_options_async_inner(
     let options = read_options(options)?;
 
     let op = handle.operator();
-    executor.spawn(async move {
+    executor.spawn_operation(context, async move {
         let result = op
             .copy_options(&source_path, &target_path, options)
             .await
@@ -867,7 +867,7 @@ fn operator_rename_with_options_async_inner(
     let options = read_options(options)?;
 
     let op = handle.operator();
-    executor.spawn(async move {
+    executor.spawn_operation(context, async move {
         let result = op
             .rename_options(&source_path, &target_path, options)
             .await
@@ -957,7 +957,7 @@ fn operator_restore_with_options_async_inner(
     let options = read_options(options)?;
 
     let op = handle.operator();
-    executor.spawn(async move {
+    executor.spawn_operation(context, async move {
         let result = op
             .restore_options(&path, options)
             .await
@@ -1075,7 +1075,7 @@ fn operator_compose_with_options_async_inner(
     let options = read_options(options)?;
 
     let op = handle.operator();
-    executor.spawn(async move {
+    executor.spawn_operation(context, async move {
         let result = op
             .compose_options(sources, &target_path, options)
             .await
@@ -1130,7 +1130,7 @@ fn operator_presign_read_async_inner(
     let expire = Duration::from_nanos(expire_nanos);
 
     let op = handle.operator();
-    executor.spawn(async move {
+    executor.spawn_operation(context, async move {
         let result = op
             .presign_read(&path, expire)
             .await
@@ -1185,7 +1185,7 @@ fn operator_presign_write_async_inner(
     let expire = Duration::from_nanos(expire_nanos);
 
     let op = handle.operator();
-    executor.spawn(async move {
+    executor.spawn_operation(context, async move {
         let result = op
             .presign_write(&path, expire)
             .await
@@ -1240,7 +1240,7 @@ fn operator_presign_stat_async_inner(
     let expire = Duration::from_nanos(expire_nanos);
 
     let op = handle.operator();
-    executor.spawn(async move {
+    executor.spawn_operation(context, async move {
         let result = op
             .presign_stat(&path, expire)
             .await
@@ -1295,7 +1295,7 @@ fn operator_presign_delete_async_inner(
     let expire = Duration::from_nanos(expire_nanos);
 
     let op = handle.operator();
-    executor.spawn(async move {
+    executor.spawn_operation(context, async move {
         let result = op
             .presign_delete(&path, expire)
             .await
@@ -1482,7 +1482,7 @@ fn operator_input_stream_read_next_async_inner(
     let callback = require_callback(callback)?;
 
     let inner = stream.inner.clone();
-    stream.executor.spawn(async move {
+    stream.executor.spawn_operation(context, async move {
         let value = inner.lock().await.next().await;
 
         callback(
@@ -1682,7 +1682,7 @@ fn operator_lister_next_async_inner(
     let callback = require_callback(callback)?;
 
     let inner = lister.inner.clone();
-    lister.executor.spawn(async move {
+    lister.executor.spawn_operation(context, async move {
         let result = inner
             .lock()
             .await
@@ -1789,7 +1789,7 @@ fn operator_delete_many_async_inner(
     let callback = require_callback(callback)?;
 
     let op = handle.operator();
-    executor.spawn(async move {
+    executor.spawn_operation(context, async move {
         let result = op
             .delete_iter(targets)
             .await
@@ -1952,7 +1952,7 @@ fn operator_output_stream_write_async_inner(
     };
 
     let inner = stream.inner.clone();
-    stream.executor.spawn(async move {
+    stream.executor.spawn_operation(context, async move {
         let result = inner
             .lock()
             .await
@@ -2044,7 +2044,7 @@ fn operator_output_stream_close_async_inner(
     let callback = require_callback(callback)?;
 
     let inner = stream.inner.clone();
-    stream.executor.spawn(async move {
+    stream.executor.spawn_operation(context, async move {
         let result = inner
             .lock()
             .await
@@ -2113,7 +2113,7 @@ fn operator_output_stream_abort_async_inner(
     let callback = require_callback(callback)?;
 
     let inner = stream.inner.clone();
-    stream.executor.spawn(async move {
+    stream.executor.spawn_operation(context, async move {
         let result = inner
             .lock()
             .await
@@ -2276,7 +2276,7 @@ fn operator_write_with_options_async_inner(
     let payload = take_payload(slot, committed_in_current)?;
 
     let op = handle.operator();
-    executor.spawn(async move {
+    executor.spawn_operation(context, async move {
         let result = op
             .write_options(&path, payload, options)
             .await
@@ -2407,7 +2407,7 @@ fn operator_write_bytes_with_options_async_inner(
     };
 
     let op = handle.operator();
-    executor.spawn(async move {
+    executor.spawn_operation(context, async move {
         let result = op
             .write_options(&path, payload, options)
             .await
@@ -2503,7 +2503,7 @@ fn operator_read_with_options_async_inner(
     let options = read_options(options)?;
 
     let op = handle.operator();
-    executor.spawn(async move {
+    executor.spawn_operation(context, async move {
         let result = op
             .read_options(&path, options)
             .await
@@ -2598,7 +2598,7 @@ fn operator_stat_with_options_async_inner(
     let options = read_options(options)?;
 
     let op = handle.operator();
-    executor.spawn(async move {
+    executor.spawn_operation(context, async move {
         let result = op
             .stat_options(&path, options)
             .await
@@ -2679,7 +2679,7 @@ fn operator_exists_async_inner(
     let callback = require_callback(callback)?;
 
     let op = handle.operator();
-    executor.spawn(async move {
+    executor.spawn_operation(context, async move {
         let result = op
             .exists(&path)
             .await
@@ -2747,7 +2747,7 @@ fn operator_check_async_inner(
     let callback = require_callback(callback)?;
 
     let op = handle.operator();
-    executor.spawn(async move {
+    executor.spawn_operation(context, async move {
         let result = op.check().await.map_err(OpenDALError::from_opendal_error);
 
         callback(
@@ -2839,7 +2839,7 @@ fn operator_list_with_options_async_inner(
     let options = read_options(options)?;
 
     let op = handle.operator();
-    executor.spawn(async move {
+    executor.spawn_operation(context, async move {
         let result = op
             .list_options(&path, options)
             .await

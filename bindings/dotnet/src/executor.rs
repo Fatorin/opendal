@@ -15,17 +15,30 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::available_parallelism;
+
+use tokio::sync::oneshot;
 
 use crate::error::OpenDALError;
 use crate::result::OpendalExecutorResult;
 use crate::utils::config_invalid_error;
 
 static DEFAULT_EXECUTOR: OnceLock<Arc<Executor>> = OnceLock::new();
+
+type CanceledCallback = extern "C" fn(context: i64);
+
+/// Unfinished operations, by the context of their completion callback.
+static OPERATIONS: LazyLock<Mutex<HashMap<i64, oneshot::Sender<CanceledCallback>>>> =
+    LazyLock::new(Default::default);
+
+fn operations() -> MutexGuard<'static, HashMap<i64, oneshot::Sender<CanceledCallback>>> {
+    OPERATIONS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub struct Executor {
     runtime: Option<tokio::runtime::Runtime>,
@@ -80,6 +93,29 @@ impl Executor {
             let _keep_alive = keep_alive;
             future.await
         })
+    }
+
+    /// Spawn an operation that ends by invoking its completion callback.
+    ///
+    /// `operation_cancel` can stop it before that. The canceled callback then runs
+    /// instead, after the operation has been dropped.
+    pub fn spawn_operation(
+        self: &Arc<Self>,
+        context: i64,
+        operation: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let (cancel, canceled) = oneshot::channel();
+        operations().insert(context, cancel);
+        self.spawn(async move {
+            tokio::select! {
+                // Prefer a finished operation, so that its result is not lost.
+                biased;
+                _ = operation => {
+                    operations().remove(&context);
+                }
+                Ok(callback) = canceled => callback(context),
+            }
+        });
     }
 }
 
@@ -171,6 +207,28 @@ pub unsafe extern "C" fn executor_free(executor: *mut c_void) {
     }
 }
 
+/// Request that the operation with the given callback context stops.
+///
+/// Exactly one callback runs for each operation: its own if it finishes first, or
+/// `callback` after it has stopped. A finished operation ignores this call.
+///
+/// A stopped operation sends no further requests. One that the HTTP client is
+/// already sending, or file I/O that already started, can still take effect.
+/// # Safety
+///
+/// - `callback` must be a valid function pointer and remain callable until invoked.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn operation_cancel(context: i64, callback: Option<CanceledCallback>) {
+    let Some(callback) = callback else {
+        return;
+    };
+
+    if let Some(cancel) = operations().remove(&context) {
+        // Sending fails if the operation has just finished.
+        let _ = cancel.send(callback);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +275,36 @@ mod tests {
 
         futures::executor::block_on(handle)
             .expect("dropping executor on a Tokio worker thread must not panic");
+    }
+
+    #[test]
+    fn canceled_operation_stops_before_its_callback() {
+        static STOPPED: OnceLock<()> = OnceLock::new();
+        static CALLBACK: OnceLock<mpsc::Sender<bool>> = OnceLock::new();
+
+        struct Operation;
+        impl Drop for Operation {
+            fn drop(&mut self) {
+                let _ = STOPPED.set(());
+            }
+        }
+
+        extern "C" fn on_canceled(_: i64) {
+            let stopped = STOPPED.get().is_some();
+            let _ = CALLBACK.get().map(|sender| sender.send(stopped));
+        }
+
+        let (sender, receiver) = mpsc::channel();
+        CALLBACK.set(sender).expect("set callback once");
+        let executor = Arc::new(Executor::new(1).expect("create executor"));
+        let operation = Operation;
+        executor.spawn_operation(i64::MIN, async move {
+            let _operation = operation;
+            std::future::pending::<()>().await;
+        });
+
+        unsafe { operation_cancel(i64::MIN, Some(on_canceled)) };
+
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(5)), Ok(true));
     }
 }

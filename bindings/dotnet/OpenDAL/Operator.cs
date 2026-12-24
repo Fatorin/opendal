@@ -328,7 +328,7 @@ public partial class Operator : SafeHandle
     /// <param name="path">Target path in the configured backend.</param>
     /// <param name="content">Bytes to write.</param>
     /// <param name="options">Additional write options, or <see langword="null"/> for default behavior.</param>
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     /// <returns>A task that resolves with the metadata of the written object.</returns>
     public Task<Metadata> WriteAsync(
         string path,
@@ -404,11 +404,11 @@ public partial class Operator : SafeHandle
     /// <param name="path">Target path in the configured backend.</param>
     /// <param name="content">Allocated buffer holding the bytes to write.</param>
     /// <param name="options">Additional write options, or <see langword="null"/> for default behavior.</param>
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     /// <returns>A task that resolves with the metadata of the written object.</returns>
     /// <exception cref="ObjectDisposedException">The operator or buffer has been disposed.</exception>
     /// <exception cref="InvalidOperationException">The buffer contents were already consumed by a write.</exception>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is already canceled.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is canceled.</exception>
     /// <exception cref="OpenDALException">Native write submission fails immediately.</exception>
     internal Task<Metadata> WriteAsync(
         string path,
@@ -473,12 +473,12 @@ public partial class Operator : SafeHandle
     /// without growing; it is an estimate, not a limit.
     /// </param>
     /// <param name="options">Additional write options, or <see langword="null"/> for default behavior.</param>
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     /// <returns>A task that resolves with the metadata of the written object.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="fill"/> is null.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="sizeHint"/> is negative.</exception>
     /// <exception cref="ObjectDisposedException">The operator or executor has been disposed.</exception>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is already canceled.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is canceled.</exception>
     /// <exception cref="OpenDALException">Native write submission fails immediately.</exception>
     public async Task<Metadata> WriteAsync(
         string path,
@@ -512,7 +512,7 @@ public partial class Operator : SafeHandle
     /// </summary>
     /// <param name="path">Source path in the configured backend.</param>
     /// <param name="options">Additional read options, or <see langword="null"/> for default behavior.</param>
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     /// <returns>A task that resolves with the read content.</returns>
     public Task<byte[]> ReadAsync(
         string path,
@@ -559,10 +559,10 @@ public partial class Operator : SafeHandle
     /// </remarks>
     /// <param name="path">Source path in the configured backend.</param>
     /// <param name="options">Additional read options, or <see langword="null"/> for default behavior.</param>
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     /// <returns>A task that resolves with the content as a disposable native buffer.</returns>
     /// <exception cref="ObjectDisposedException">The operator or executor has been disposed.</exception>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is already canceled.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is canceled.</exception>
     /// <exception cref="OpenDALException">Native read submission fails immediately.</exception>
     internal async Task<ReadBuffer> ReadBufferAsync(
         string path,
@@ -638,8 +638,8 @@ public partial class Operator : SafeHandle
     /// <see cref="ReadOnlySequence{T}"/> over native memory, without copying
     /// into a managed array.
     /// </summary>
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is already canceled.</exception>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is canceled.</exception>
     public async Task<T> ReadAsync<T>(
         string path,
         Func<ReadOnlySequence<byte>, T> consume,
@@ -654,8 +654,7 @@ public partial class Operator : SafeHandle
 
     /// <summary>
     /// Native read callback that keeps ownership of a successful payload with
-    /// the awaiter instead of materializing it. Without an awaiter, for
-    /// example after cancellation, the payload is released here.
+    /// the awaiter instead of materializing it.
     /// </summary>
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     internal static void OnReadResultRetained(long context, OpenDALReadResult result)
@@ -667,12 +666,7 @@ public partial class Operator : SafeHandle
         }
 
         state.DisposeCancellation();
-        if (!state.Completion.TrySetResult(result))
-        {
-            // Cancellation won the completion race, so no awaiter will ever
-            // take ownership of this payload.
-            result.Release();
-        }
+        state.Completion.SetResult(result);
     }
 
     /// <summary>
@@ -698,7 +692,7 @@ public partial class Operator : SafeHandle
     /// </summary>
     /// <param name="path">Target path in the configured backend.</param>
     /// <param name="options">Additional stat options.</param>
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     /// <returns>A task that resolves with metadata.</returns>
     public Task<Metadata> StatAsync(
         string path,
@@ -751,7 +745,7 @@ public partial class Operator : SafeHandle
     /// any other error is thrown.
     /// </remarks>
     /// <param name="path">Target path in the configured backend.</param>
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     /// <returns>A task that resolves with <see langword="true"/> when the path exists.</returns>
     public Task<bool> ExistsAsync(string path, CancellationToken cancellationToken = default)
     {
@@ -795,7 +789,7 @@ public partial class Operator : SafeHandle
     /// Lists the root with a limit of one entry. A <c>NotFound</c> error is
     /// treated as success; any other error is thrown.
     /// </remarks>
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     /// <returns>A task that completes when the native callback reports completion.</returns>
     public Task CheckAsync(CancellationToken cancellationToken = default)
     {
@@ -839,7 +833,7 @@ public partial class Operator : SafeHandle
     /// </summary>
     /// <param name="path">Target path in the configured backend.</param>
     /// <param name="options">Additional list options.</param>
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     /// <returns>A task that resolves with listed entries.</returns>
     public Task<IReadOnlyList<Entry>> ListAsync(
         string path,
@@ -898,7 +892,7 @@ public partial class Operator : SafeHandle
     /// </remarks>
     /// <param name="path">Target path in the configured backend.</param>
     /// <param name="options">Additional list options.</param>
-    /// <param name="cancellationToken">Cancellation token for the enumeration.</param>
+    /// <param name="cancellationToken">Token that cancels the enumeration.</param>
     /// <returns>A lazily evaluated asynchronous sequence of entries.</returns>
     public IAsyncEnumerable<Entry> EnumerateEntriesAsync(
         string path,
@@ -935,8 +929,6 @@ public partial class Operator : SafeHandle
         ListOptions? options,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        // A batch abandoned by cancellation keeps the native listing alive
-        // until it completes, so releasing the handle on exit is safe.
         using var lister = CreateLister(path, options);
         while (true)
         {
@@ -1028,7 +1020,7 @@ public partial class Operator : SafeHandle
     /// </summary>
     /// <param name="path">Target path in the configured backend.</param>
     /// <param name="options">Additional delete options.</param>
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     /// <returns>A task that completes when the native callback reports completion.</returns>
     public Task DeleteAsync(string path, DeleteOptions? options = null, CancellationToken cancellationToken = default)
     {
@@ -1090,7 +1082,7 @@ public partial class Operator : SafeHandle
     /// <param name="targets">
     /// Paths to delete; a plain path or a listed <see cref="Entry"/> converts to a <see cref="DeleteInput"/>.
     /// </param>
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     /// <returns>A task that completes when every deletion is applied.</returns>
     public async Task DeleteManyAsync(IEnumerable<DeleteInput> targets, CancellationToken cancellationToken = default)
     {
@@ -1178,7 +1170,7 @@ public partial class Operator : SafeHandle
     /// Creates a directory at the specified path asynchronously.
     /// </summary>
     /// <param name="path">Target path in the configured backend.</param>
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     /// <returns>A task that completes when the native callback reports completion.</returns>
     public Task CreateDirAsync(string path, CancellationToken cancellationToken = default)
     {
@@ -1228,7 +1220,7 @@ public partial class Operator : SafeHandle
     /// <param name="sourcePath">Source path in the configured backend.</param>
     /// <param name="targetPath">Target path in the configured backend.</param>
     /// <param name="options">Additional copy options.</param>
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     /// <returns>A task that resolves with the metadata of the copied object.</returns>
     public Task<Metadata> CopyAsync(
         string sourcePath,
@@ -1285,7 +1277,7 @@ public partial class Operator : SafeHandle
     /// <param name="sourcePath">Source path in the configured backend.</param>
     /// <param name="targetPath">Target path in the configured backend.</param>
     /// <param name="options">Additional rename options.</param>
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     /// <returns>A task that completes when the native callback reports completion.</returns>
     public Task RenameAsync(
         string sourcePath,
@@ -1343,7 +1335,7 @@ public partial class Operator : SafeHandle
     /// </remarks>
     /// <param name="path">Target path in the configured backend.</param>
     /// <param name="options">Additional restore options.</param>
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     /// <returns>A task that completes when the native callback reports completion.</returns>
     public Task RestoreAsync(string path, RestoreOptions? options = null, CancellationToken cancellationToken = default)
     {
@@ -1409,7 +1401,7 @@ public partial class Operator : SafeHandle
     /// <param name="sources">Ordered source files; a plain path converts to a <see cref="ComposeInput"/>.</param>
     /// <param name="targetPath">Target path in the configured backend.</param>
     /// <param name="options">Additional compose options.</param>
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     /// <returns>A task that resolves with the metadata of the composed object.</returns>
     public Task<Metadata> ComposeAsync(
         IEnumerable<ComposeInput> sources,
@@ -1470,7 +1462,7 @@ public partial class Operator : SafeHandle
     /// Removes all entries under the specified path recursively asynchronously.
     /// </summary>
     /// <param name="path">Target path in the configured backend.</param>
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     /// <returns>A task that completes when the native callback reports completion.</returns>
     public Task RemoveAllAsync(string path, CancellationToken cancellationToken = default)
     {
@@ -1795,7 +1787,7 @@ public partial class Operator : SafeHandle
     /// </summary>
     /// <typeparam name="TOutput">Managed task result type.</typeparam>
     /// <param name="submit">Submission delegate that invokes the native async API.</param>
-    /// <param name="cancellationToken">Cancellation token for managed task observation.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     /// <returns>A task completed by the corresponding native callback.</returns>
     internal static Task<TOutput> SubmitAsyncOperation<TOutput>(
         Func<long, OpenDALResult> submit,
@@ -1821,9 +1813,9 @@ public partial class Operator : SafeHandle
     /// Submits a native async operation without options and binds it to a managed task completion source.
     /// </summary>
     /// <param name="submit">Submission delegate that invokes the native async API.</param>
-    /// <param name="cancellationToken">Cancellation token for managed task observation.</param>
+    /// <param name="cancellationToken">Token that cancels the operation.</param>
     /// <returns>A task completed by the corresponding native callback.</returns>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is already canceled.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is canceled.</exception>
     /// <exception cref="OpenDALException">Native submission returns an immediate error.</exception>
     internal static Task SubmitAsyncOperation(
         Func<long, OpenDALResult> submit,
