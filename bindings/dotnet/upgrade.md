@@ -11,6 +11,36 @@ The tuple is `null` when the service does not report a full-file checksum.
 Rebuild and deploy the managed assembly and native library together: the
 native metadata payload now includes checksum fields.
 
+## Write stream disposal
+
+Disposing an open `OperatorOutputStream` now throws when completing the write
+fails. `Dispose` and `DisposeAsync` previously discarded the error, so a write
+could be lost without notice. A failure that an earlier call already reported is
+not thrown again. If the `using` block throws and completing the write fails too,
+C# keeps only the exception from disposal.
+
+Disposal now aborts a write that failed or was canceled, so that the service can
+clean up the unfinished upload. The same applies if another call is still
+writing, for example after a timeout. That call then throws
+`ObjectDisposedException`. Previously, disposal could commit such a write with
+missing or repeated bytes.
+
+Disposal waits for native calls that are still running and for the abort,
+including retries by `RetryLayer`. It used to return early after a cancellation,
+and the canceled write could then overwrite a new object at the same path. Add a
+`TimeoutLayer` to bound the wait.
+
+Disposal does not abort after a failed or canceled `Complete` or `CompleteAsync`
+once the service may have committed the object.
+
+A canceled token passed to `WriteAsync`, `FlushAsync`, or `CompleteAsync` ends the
+whole write, even if it was canceled before the call. This covers only tokens
+that reach the stream. Wrappers and `CopyToAsync` can stop earlier, which leaves
+the stream open, so call `Abort` or `AbortAsync` in that case.
+
+A second write that overlaps a running call is rejected and ends the whole write.
+Errors after a failure carry the first one as `InnerException`.
+
 ## Capabilities and storage hints
 
 Read `op.Info.Hints.Shared` in place of `op.Info.Capability.Shared`.

@@ -162,7 +162,7 @@ public sealed class StreamBehaviorTest : BehaviorTestBase
     }
 
     [Fact]
-    public async Task StreamBehavior_DisposeAsync_ClosesBestEffort()
+    public async Task StreamBehavior_DisposeAsync_CompletesTheWrite()
     {
         if (!Supports(c => c.Read && c.Write))
         {

@@ -54,7 +54,17 @@ public sealed class OperatorOutputStream : Stream
     private enum WriteState
     {
         Open,
+        Writing,
+        Completing,
         Completed,
+
+        // A write failed, was canceled, or was interrupted by disposal. Disposal
+        // aborts the unfinished write.
+        Failed,
+
+        // A close or an explicit abort failed or was canceled. Disposal does not
+        // abort: the service may have committed the object, and an abort could
+        // then remove it.
         Abandoned,
         Aborting,
         Aborted,
@@ -62,9 +72,26 @@ public sealed class OperatorOutputStream : Stream
 
     private readonly OutputStreamHandle handle;
     private readonly byte[] buffer;
-    private WriteState writeState;
     private int buffered;
+
+    // Guards the fields below. Disposal can run while a call is still writing, for
+    // example after a timeout or from a cancellation callback. Native calls start
+    // under this lock, so none can start once disposal has changed the state.
+    private readonly object stateLock = new();
+    private WriteState writeState;
     private bool disposed;
+
+    // The last native call. It keeps running after its caller stops waiting, for
+    // example because of a cancellation. Disposal waits for it, so that the stream
+    // cannot write to the path after disposal returns.
+    private Task running = Task.CompletedTask;
+
+    // Completes when the first disposal finishes. Later ones wait for it.
+    private readonly TaskCompletionSource disposal = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    // The first failure. Later errors carry it, since wrappers such as
+    // StreamWriter flush again on disposal and would otherwise hide the cause.
+    private Exception? failure;
 
     internal OperatorOutputStream(OutputStreamHandle handle, byte[] buffer)
     {
@@ -88,7 +115,7 @@ public sealed class OperatorOutputStream : Stream
 
     public override bool CanSeek => false;
 
-    public override bool CanWrite => !disposed && writeState == WriteState.Open;
+    public override bool CanWrite => !disposed && writeState is WriteState.Open or WriteState.Writing;
 
     public override long Length => throw new NotSupportedException();
 
@@ -106,20 +133,44 @@ public sealed class OperatorOutputStream : Stream
 
     public override void Write(ReadOnlySpan<byte> source)
     {
-        ThrowIfNotWritable();
-        while (!source.IsEmpty)
+        lock (stateLock)
         {
-            var writable = buffer.Length - buffered;
-            if (writable == 0)
+            // Most small writes only fill the buffer and need no native call.
+            if (writeState == WriteState.Open && !disposed && source.Length <= buffer.Length - buffered)
             {
-                FlushBuffered();
-                writable = buffer.Length;
+                source.CopyTo(buffer.AsSpan(buffered));
+                buffered += source.Length;
+                return;
+            }
+        }
+
+        WriteThroughBuffer(source);
+    }
+
+    private void WriteThroughBuffer(ReadOnlySpan<byte> source)
+    {
+        BeginWrite(hasData: !source.IsEmpty);
+        try
+        {
+            while (!source.IsEmpty)
+            {
+                if (buffered == buffer.Length)
+                {
+                    FlushBuffered();
+                }
+
+                var take = Math.Min(buffer.Length - buffered, source.Length);
+                source[..take].CopyTo(buffer.AsSpan(buffered));
+                buffered += take;
+                source = source[take..];
             }
 
-            var take = Math.Min(writable, source.Length);
-            source[..take].CopyTo(buffer.AsSpan(buffered));
-            buffered += take;
-            source = source[take..];
+            EndWrite();
+        }
+        catch (Exception ex)
+        {
+            FailWrite(ex);
+            throw;
         }
     }
 
@@ -129,24 +180,41 @@ public sealed class OperatorOutputStream : Stream
         return WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
     }
 
+    /// <summary>
+    /// Writes bytes to the managed buffer and flushes it to the native writer
+    /// when it is full.
+    /// </summary>
+    /// <param name="source">Bytes to write.</param>
+    /// <param name="cancellationToken">
+    /// Token that cancels the whole write. The stream then rejects further writes,
+    /// and disposal aborts the write instead of completing it.
+    /// </param>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is canceled.</exception>
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default)
     {
-        ThrowIfNotWritable();
-        cancellationToken.ThrowIfCancellationRequested();
-
-        while (!source.IsEmpty)
+        BeginWrite(hasData: !source.IsEmpty);
+        try
         {
-            var writable = buffer.Length - buffered;
-            if (writable == 0)
+            cancellationToken.ThrowIfCancellationRequested();
+            while (!source.IsEmpty)
             {
-                await FlushBufferedAsync(cancellationToken).ConfigureAwait(false);
-                writable = buffer.Length;
+                if (buffered == buffer.Length)
+                {
+                    await FlushBufferedAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                var take = Math.Min(buffer.Length - buffered, source.Length);
+                source.Span[..take].CopyTo(buffer.AsSpan(buffered));
+                buffered += take;
+                source = source[take..];
             }
 
-            var take = Math.Min(writable, source.Length);
-            source.Span[..take].CopyTo(buffer.AsSpan(buffered));
-            buffered += take;
-            source = source[take..];
+            EndWrite();
+        }
+        catch (Exception ex)
+        {
+            FailWrite(ex);
+            throw;
         }
     }
 
@@ -160,20 +228,41 @@ public sealed class OperatorOutputStream : Stream
     /// </remarks>
     public override void Flush()
     {
-        ThrowIfNotWritable();
-        FlushBuffered();
-        var result = NativeMethods.operator_output_stream_flush(handle);
-        Operator.ThrowIfErrorAndRelease(result);
+        BeginWrite();
+        try
+        {
+            FlushBuffered();
+            Run(WriteState.Writing, () => NativeMethods.operator_output_stream_flush(handle));
+            EndWrite();
+        }
+        catch (Exception ex)
+        {
+            FailWrite(ex);
+            throw;
+        }
     }
 
     /// <inheritdoc cref="Flush" />
+    /// <param name="cancellationToken">
+    /// Token that cancels the whole write. The stream then rejects further writes,
+    /// and disposal aborts the write instead of completing it.
+    /// </param>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is canceled.</exception>
     public override async Task FlushAsync(CancellationToken cancellationToken)
     {
-        ThrowIfNotWritable();
-        cancellationToken.ThrowIfCancellationRequested();
-        await FlushBufferedAsync(cancellationToken).ConfigureAwait(false);
-        var result = NativeMethods.operator_output_stream_flush(handle);
-        Operator.ThrowIfErrorAndRelease(result);
+        BeginWrite();
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await FlushBufferedAsync(cancellationToken).ConfigureAwait(false);
+            Run(WriteState.Writing, () => NativeMethods.operator_output_stream_flush(handle));
+            EndWrite();
+        }
+        catch (Exception ex)
+        {
+            FailWrite(ex);
+            throw;
+        }
     }
 
     /// <summary>
@@ -181,78 +270,80 @@ public sealed class OperatorOutputStream : Stream
     /// content.
     /// </summary>
     /// <remarks>
-    /// Errors surface here, so prefer completing explicitly over relying on
-    /// disposal, which can only close best-effort. After completion the
-    /// stream rejects further writes and disposal just releases native
-    /// resources.
+    /// Prefer completing explicitly over relying on disposal: if this fails, the
+    /// stream can still <see cref="Abort"/> to clean up the unfinished write.
+    /// After completion the stream rejects further writes and disposal just
+    /// releases native resources.
     /// </remarks>
     /// <exception cref="ObjectDisposedException">The stream has been disposed.</exception>
     /// <exception cref="InvalidOperationException">The stream no longer accepts writes.</exception>
-    /// <exception cref="OpenDALException">Native close fails.</exception>
+    /// <exception cref="OpenDALException">Native write or close fails.</exception>
     public void Complete()
     {
-        ThrowIfNotWritable();
-        FlushBuffered();
-        try
-        {
-            var result = NativeMethods.operator_output_stream_close(handle);
-            Operator.ThrowIfErrorAndRelease(result);
-        }
-        catch
-        {
-            writeState = WriteState.Abandoned;
-            throw;
-        }
-
-        writeState = WriteState.Completed;
+        BeginWrite();
+        CompleteCore();
     }
 
     /// <inheritdoc cref="Complete" />
-    /// <param name="cancellationToken">Cancellation token for the managed task.</param>
+    /// <param name="cancellationToken">
+    /// Token that cancels the whole write. If it fires while the service commits
+    /// the object, the outcome is unknown.
+    /// </param>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is canceled.</exception>
     public async Task CompleteAsync(CancellationToken cancellationToken = default)
     {
-        ThrowIfNotWritable();
-        cancellationToken.ThrowIfCancellationRequested();
-        await FlushBufferedAsync(cancellationToken).ConfigureAwait(false);
+        BeginWrite();
+        await CompleteCoreAsync(cancellationToken).ConfigureAwait(false);
+    }
 
-        var context = AsyncStateRegistry.Register<bool>(out var state);
-        OpenDALResult submit;
-        unsafe
-        {
-            submit = NativeMethods.operator_output_stream_close_async(
-                handle, &OnStreamWriteCompleted, context);
-        }
-
+    private void CompleteCore()
+    {
         try
         {
-            Operator.ThrowIfErrorAndRelease(submit);
+            FlushBuffered();
+            Run(WriteState.Completing, () => NativeMethods.operator_output_stream_close(handle));
+            TryMoveTo(WriteState.Completing, WriteState.Completed);
         }
-        catch
+        catch (Exception ex)
         {
-            AsyncStateRegistry.Unregister(context);
-            writeState = WriteState.Abandoned;
+            FailWrite(ex);
             throw;
         }
+    }
 
-        state.BindCancellation(cancellationToken);
+    private async Task CompleteCoreAsync(CancellationToken cancellationToken)
+    {
         try
         {
-            await state.Completion.Task.ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            await FlushBufferedAsync(cancellationToken).ConfigureAwait(false);
+
+            // Past this point a cancellation can no longer prevent the commit.
+            cancellationToken.ThrowIfCancellationRequested();
+            await RunAsync(WriteState.Completing, context =>
+            {
+                unsafe
+                {
+                    return NativeMethods.operator_output_stream_close_async(handle, &OnStreamWriteCompleted, context);
+                }
+            }, cancellationToken).ConfigureAwait(false);
+            TryMoveTo(WriteState.Completing, WriteState.Completed);
         }
-        catch
+        catch (Exception ex)
         {
-            writeState = WriteState.Abandoned;
+            FailWrite(ex);
             throw;
         }
-
-        writeState = WriteState.Completed;
     }
 
     /// <summary>
-    /// Discards buffered bytes and asks the backend to clean up the unfinished write.
+    /// Discards buffered bytes and asks the backend to clean up the unfinished
+    /// write, after waiting for a native write that is still running.
     /// </summary>
     /// <remarks>
-    /// Already visible data may remain. Abort can be retried after a cleanup
+    /// Already visible data may remain. After a failed <see cref="Complete"/> the
+    /// service may have committed the object, and aborting can remove it on some
+    /// services, so check the object first. Abort can be retried after a cleanup
     /// failure. Once abort starts, the stream rejects writes and disposal only
     /// releases the native handle.
     /// </remarks>
@@ -261,51 +352,104 @@ public sealed class OperatorOutputStream : Stream
     /// <exception cref="OpenDALException">Backend cleanup fails.</exception>
     public void Abort()
     {
-        BeginAbort();
-        try
+        TaskCompletionSource done;
+        Task previous;
+        lock (stateLock)
         {
-            Operator.ThrowIfErrorAndRelease(NativeMethods.operator_output_stream_abort(handle));
-            writeState = WriteState.Aborted;
+            ThrowIfTerminated();
+            done = StartAbort(out previous);
         }
-        catch
-        {
-            writeState = WriteState.Abandoned;
-            throw;
-        }
+
+        AbortCore(done, previous);
     }
 
     /// <inheritdoc cref="Abort" />
     /// <returns>A task that completes when the backend reports the cleanup result.</returns>
     public async Task AbortAsync()
     {
-        BeginAbort();
-        var context = AsyncStateRegistry.Register<bool>(out var state);
+        TaskCompletionSource done;
+        Task previous;
+        lock (stateLock)
+        {
+            ThrowIfTerminated();
+            done = StartAbort(out previous);
+        }
+
+        await AbortCoreAsync(done, previous).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Makes an abort the running call, so that disposal waits for all of it.
+    /// </summary>
+    private TaskCompletionSource StartAbort(out Task previous)
+    {
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (stateLock)
+        {
+            writeState = WriteState.Aborting;
+            previous = running;
+            running = done.Task;
+        }
+
+        return done;
+    }
+
+    private void AbortCore(TaskCompletionSource done, Task previous)
+    {
         try
         {
-            OpenDALResult submit;
-            unsafe
-            {
-                submit = NativeMethods.operator_output_stream_abort_async(
-                    handle, &OnStreamWriteCompleted, context);
-            }
-
-            Operator.ThrowIfErrorAndRelease(submit);
-            await state.Completion.Task.ConfigureAwait(false);
-            writeState = WriteState.Aborted;
+            Wait(previous);
+            Operator.ThrowIfErrorAndRelease(NativeMethods.operator_output_stream_abort(handle));
+            TryMoveTo(WriteState.Aborting, WriteState.Aborted);
         }
-        catch
+        catch (Exception ex)
         {
-            AsyncStateRegistry.Unregister(context);
-            writeState = WriteState.Abandoned;
+            failure ??= ex;
+            TryMoveTo(WriteState.Aborting, WriteState.Abandoned);
             throw;
+        }
+        finally
+        {
+            done.SetResult();
         }
     }
 
-    private void BeginAbort()
+    private async Task AbortCoreAsync(TaskCompletionSource done, Task previous)
     {
-        ThrowIfTerminated();
-        buffered = 0;
-        writeState = WriteState.Aborting;
+        try
+        {
+            await previous.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await Operator.SubmitAsyncOperation(context =>
+            {
+                unsafe
+                {
+                    return NativeMethods.operator_output_stream_abort_async(handle, &OnStreamWriteCompleted, context);
+                }
+            }, CancellationToken.None).ConfigureAwait(false);
+            TryMoveTo(WriteState.Aborting, WriteState.Aborted);
+        }
+        catch (Exception ex)
+        {
+            failure ??= ex;
+            TryMoveTo(WriteState.Aborting, WriteState.Abandoned);
+            throw;
+        }
+        finally
+        {
+            done.SetResult();
+        }
+    }
+
+    /// <summary>
+    /// Pushes the managed buffer to the native writer.
+    /// </summary>
+    private void FlushBuffered()
+    {
+        if (buffered > 0)
+        {
+            Run(WriteState.Writing, () => NativeMethods.operator_output_stream_write(handle, buffer, (nuint)buffered));
+            buffered = 0;
+        }
     }
 
     /// <summary>
@@ -314,47 +458,18 @@ public sealed class OperatorOutputStream : Stream
     /// </summary>
     private async ValueTask FlushBufferedAsync(CancellationToken cancellationToken)
     {
-        if (buffered == 0)
+        if (buffered > 0)
         {
-            return;
-        }
-
-        var context = AsyncStateRegistry.Register<bool>(out var state);
-        OpenDALResult submit;
-        unsafe
-        {
-            submit = NativeMethods.operator_output_stream_write_async(
-                handle, buffer, (nuint)buffered, &OnStreamWriteCompleted, context);
-        }
-
-        try
-        {
-            Operator.ThrowIfErrorAndRelease(submit);
-        }
-        catch
-        {
-            AsyncStateRegistry.Unregister(context);
-            writeState = WriteState.Abandoned;
+            await RunAsync(WriteState.Writing, context =>
+            {
+                unsafe
+                {
+                    return NativeMethods.operator_output_stream_write_async(
+                        handle, buffer, (nuint)buffered, &OnStreamWriteCompleted, context);
+                }
+            }, cancellationToken).ConfigureAwait(false);
             buffered = 0;
-            throw;
         }
-
-        state.BindCancellation(cancellationToken);
-        try
-        {
-            await state.Completion.Task.ConfigureAwait(false);
-        }
-        catch
-        {
-            // The submitted bytes already belong to the native writer, so the
-            // stream cannot tell what landed. Poison it rather than risk
-            // flushing the same bytes twice.
-            writeState = WriteState.Abandoned;
-            buffered = 0;
-            throw;
-        }
-
-        buffered = 0;
     }
 
     /// <summary>
@@ -381,36 +496,152 @@ public sealed class OperatorOutputStream : Stream
         throw new NotSupportedException();
     }
 
-    private void FlushBuffered()
+    /// <summary>
+    /// Claims the stream for one call.
+    /// </summary>
+    /// <param name="hasData">
+    /// Whether rejecting the call loses data. An overlapping write then ends the
+    /// whole write, so that no object is committed without that data.
+    /// </param>
+    private void BeginWrite(bool hasData = false)
     {
-        if (buffered == 0)
+        lock (stateLock)
         {
-            return;
+            if (writeState == WriteState.Open && !disposed)
+            {
+                writeState = WriteState.Writing;
+                return;
+            }
+
+            ThrowIfTerminated();
+            if (writeState is WriteState.Writing or WriteState.Completing)
+            {
+                var overlap = new InvalidOperationException("Another call is still running on this stream.");
+                if (hasData && writeState == WriteState.Writing)
+                {
+                    FailWrite(overlap);
+                }
+
+                throw overlap;
+            }
+
+            throw NotOpenException();
+        }
+    }
+
+    private void EndWrite()
+    {
+        lock (stateLock)
+        {
+            ThrowIfInterrupted();
+            writeState = WriteState.Open;
+        }
+    }
+
+    /// <summary>
+    /// Runs a native call for the call that claimed the stream.
+    /// </summary>
+    private void Run(WriteState next, Func<OpenDALResult> call)
+    {
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (stateLock)
+        {
+            ThrowIfInterrupted();
+            writeState = next;
+            running = done.Task;
         }
 
         try
         {
-            var result = NativeMethods.operator_output_stream_write(handle, buffer, (nuint)buffered);
-            Operator.ThrowIfErrorAndRelease(result);
+            Operator.ThrowIfErrorAndRelease(call());
         }
-        catch
+        finally
         {
-            writeState = WriteState.Abandoned;
-            buffered = 0;
-            throw;
+            done.SetResult();
         }
-
-        buffered = 0;
     }
 
-    private void ThrowIfNotWritable()
+    /// <summary>
+    /// Runs a native call for the call that claimed the stream. A cancellation
+    /// stops waiting for the native call, but does not stop the call itself.
+    /// </summary>
+    private async Task RunAsync(WriteState next, Func<long, OpenDALResult> submit, CancellationToken cancellationToken)
     {
-        ThrowIfTerminated();
-        if (writeState == WriteState.Abandoned)
+        Task call;
+        lock (stateLock)
         {
-            throw new InvalidOperationException(
-                "The stream no longer accepts writes after a failed flush, close, or abort.");
+            ThrowIfInterrupted();
+            call = Operator.SubmitAsyncOperation(submit, CancellationToken.None);
+            writeState = next;
+            running = call;
         }
+
+        await call.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static void Wait(Task task)
+    {
+        // Neither line throws if the task failed. The caller of that native call
+        // gets its error, unless it stopped waiting.
+        Task.WaitAny(task);
+        _ = task.Exception;
+    }
+
+    private bool TryMoveTo(WriteState current, WriteState next)
+    {
+        lock (stateLock)
+        {
+            if (writeState != current)
+            {
+                return false;
+            }
+
+            writeState = next;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Ends the write after a failed or canceled call.
+    /// </summary>
+    private void FailWrite(Exception exception)
+    {
+        lock (stateLock)
+        {
+            failure ??= exception;
+            if (!TryMoveTo(WriteState.Writing, WriteState.Failed))
+            {
+                TryMoveTo(WriteState.Completing, WriteState.Abandoned);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Throws if something else ended the write while the current call was running.
+    /// </summary>
+    private void ThrowIfInterrupted()
+    {
+        if (writeState == WriteState.Writing)
+        {
+            return;
+        }
+
+        if (disposed)
+        {
+            throw new ObjectDisposedException(
+                GetType().FullName,
+                "The stream was disposed while this call was running, so the write was discarded.");
+        }
+
+        ThrowIfTerminated();
+        throw NotOpenException();
+    }
+
+    private InvalidOperationException NotOpenException()
+    {
+        return new InvalidOperationException(
+            "The stream no longer accepts writes after a cancellation or a failed write, close, or abort.",
+            failure);
     }
 
     private void ThrowIfTerminated()
@@ -428,36 +659,56 @@ public sealed class OperatorOutputStream : Stream
     }
 
     /// <summary>
-    /// Releases the stream. For an open stream, disposal closes the write
-    /// best-effort. Call <see cref="Complete"/> or <see cref="CompleteAsync"/>
-    /// to observe close errors. After abort or a failed flush or close,
-    /// disposal releases the handle without committing the write.
+    /// Releases the stream. For an open stream, disposal first completes the
+    /// write as <see cref="Complete"/> does. After a failed or canceled write, or
+    /// while another call is still writing, disposal instead aborts the write as
+    /// <see cref="Abort"/> does.
     /// </summary>
+    /// <remarks>
+    /// Disposal waits for native calls that are still running, even if they were
+    /// canceled, so the stream does not touch the path after disposal returns. Add
+    /// a <see cref="Layer.TimeoutLayer"/> to bound that time. Disposal does not
+    /// report abort errors, and it does not abort after a failed or canceled close,
+    /// since the service may have committed the object.
+    /// </remarks>
+    /// <exception cref="OpenDALException">
+    /// Completing the write fails. The stream is released anyway. A failure that
+    /// an earlier call already reported is not thrown again.
+    /// </exception>
     protected override void Dispose(bool disposing)
     {
-        if (!disposed)
+        if (disposing)
         {
+            if (!TryBeginDispose(out var complete, out var pending))
+            {
+                disposal.Task.Wait();
+                return;
+            }
+
             try
             {
-                if (disposing && writeState == WriteState.Open)
+                Wait(pending);
+                if (complete)
                 {
-                    FlushBuffered();
-                    var close = NativeMethods.operator_output_stream_close(handle);
-                    Operator.ThrowIfErrorAndRelease(close);
+                    CompleteCore();
                 }
-            }
-            catch
-            {
-                // Best-effort close only; Complete() is the throwing path.
             }
             finally
             {
-                buffered = 0;
-                disposed = true;
-                if (disposing)
+                if (writeState == WriteState.Failed)
                 {
-                    handle.Dispose();
+                    try
+                    {
+                        AbortCore(StartAbort(out var previous), previous);
+                    }
+                    catch (OpenDALException)
+                    {
+                        // The caller gets the write error, which matters more.
+                    }
                 }
+
+                handle.Dispose();
+                disposal.SetResult();
             }
         }
 
@@ -467,19 +718,66 @@ public sealed class OperatorOutputStream : Stream
     /// <inheritdoc cref="Dispose(bool)" />
     public override async ValueTask DisposeAsync()
     {
-        if (!disposed && writeState == WriteState.Open)
+        if (!TryBeginDispose(out var complete, out var pending))
         {
-            try
-            {
-                await CompleteAsync().ConfigureAwait(false);
-            }
-            catch
-            {
-                // Best-effort close only; CompleteAsync() is the throwing path.
-            }
+            await disposal.Task.ConfigureAwait(false);
+            return;
         }
 
-        Dispose();
+        try
+        {
+            await pending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (complete)
+            {
+                await CompleteCoreAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            if (writeState == WriteState.Failed)
+            {
+                try
+                {
+                    await AbortCoreAsync(StartAbort(out var previous), previous).ConfigureAwait(false);
+                }
+                catch (OpenDALException)
+                {
+                    // The caller gets the write error, which matters more.
+                }
+            }
+
+            handle.Dispose();
+            disposal.SetResult();
+        }
+
         GC.SuppressFinalize(this);
+    }
+
+    /// <summary>
+    /// Claims the disposal of the stream and interrupts a call that is writing.
+    /// </summary>
+    /// <param name="complete">Whether the caller has to complete the write.</param>
+    /// <param name="pending">The native call to wait for before anything else.</param>
+    /// <returns><see langword="false"/> if another call already disposes the stream.</returns>
+    private bool TryBeginDispose(out bool complete, out Task pending)
+    {
+        lock (stateLock)
+        {
+            pending = running;
+            complete = false;
+            if (disposed)
+            {
+                return false;
+            }
+
+            disposed = true;
+            complete = TryMoveTo(WriteState.Open, WriteState.Writing);
+            if (!complete)
+            {
+                TryMoveTo(WriteState.Writing, WriteState.Failed);
+            }
+
+            return true;
+        }
     }
 }

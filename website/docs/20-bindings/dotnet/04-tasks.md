@@ -116,8 +116,7 @@ reader.CopyTo(ms);
 ## Stream a large upload
 
 `OpenWriteStream` returns an `OperatorOutputStream`. Write incrementally, then
-call `CompleteAsync` (or `Complete`) to flush, close the native writer, and
-surface any write error — an error raised during plain disposal is lost:
+call `CompleteAsync` (or `Complete`) to flush and commit the object:
 
 ```csharp
 using System.Text;
@@ -129,6 +128,46 @@ await using (var writer = op.OpenWriteStream("big.bin"))
     await writer.CompleteAsync();
 }
 ```
+
+Disposing an open stream also commits it, and throws if that fails. When copying
+from a source, an error or a cancellation in the source leaves the output stream
+open, so disposal would commit the bytes written so far. Abort the write first:
+
+```csharp
+await using var source = File.OpenRead("big.bin");
+await using var writer = op.OpenWriteStream("big.bin");
+try
+{
+    await source.CopyToAsync(writer, cancellationToken);
+    await writer.CompleteAsync(cancellationToken);
+}
+catch when (writer.CanWrite)
+{
+    try
+    {
+        await writer.AbortAsync();
+    }
+    catch (OpenDALException)
+    {
+        // Not every service supports abort. Keep the original error.
+    }
+
+    throw;
+}
+```
+
+`CanWrite` is `false` once the write itself failed or was canceled. Disposal then
+aborts it. Cleanup depends on the service: one that writes in place, such as `fs`
+without `atomic_write_dir`, can keep partial data at the path.
+
+Disposal waits until the service has answered, so you can write to the same path
+again afterwards. Add a `TimeoutLayer` to bound the wait.
+
+If `CompleteAsync` fails or is canceled during the commit, the service may have
+committed the object anyway, so disposal does not abort. An unfinished upload can
+stay behind. To remove it, catch the error inside the `using` block, check the
+object, and call `AbortAsync`, which on some services removes a committed object.
+Many services can also expire unfinished uploads through a lifecycle rule.
 
 `OpenWriteStream` also accepts a `bufferSize` argument that controls how much is
 buffered before flushing to the backend.

@@ -239,7 +239,7 @@ public sealed class StreamLifecycleTest
             Assert.False(output.CanWrite);
             Assert.Throws<InvalidOperationException>(() => output.Write(new byte[1]));
             Assert.Throws<InvalidOperationException>(output.Flush);
-            Assert.Throws<InvalidOperationException>(output.Complete);
+            Assert.Same(ex, Assert.Throws<InvalidOperationException>(output.Complete).InnerException);
         }
         finally
         {
@@ -269,11 +269,12 @@ public sealed class StreamLifecycleTest
             Assert.False(completion.IsCompleted);
             cancelCts.Cancel();
 
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => completion);
+            var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => completion);
 
             Assert.False(output.CanWrite);
             await Assert.ThrowsAsync<InvalidOperationException>(async () => await output.WriteAsync(new byte[1], CT));
-            await Assert.ThrowsAsync<InvalidOperationException>(() => output.CompleteAsync(CT));
+            var later = await Assert.ThrowsAsync<InvalidOperationException>(() => output.CompleteAsync(CT));
+            Assert.Same(ex, later.InnerException);
         }
         finally
         {
@@ -303,7 +304,8 @@ public sealed class StreamLifecycleTest
             Assert.False(output.CanWrite);
             await Assert.ThrowsAsync<InvalidOperationException>(async () => await output.WriteAsync(new byte[1], CT));
             await Assert.ThrowsAsync<InvalidOperationException>(() => output.FlushAsync(CT));
-            await Assert.ThrowsAsync<InvalidOperationException>(() => output.CompleteAsync(CT));
+            var later = await Assert.ThrowsAsync<InvalidOperationException>(() => output.CompleteAsync(CT));
+            Assert.Same(ex, later.InnerException);
 
             // Remove the existing object before disposal so a retry of close_async()
             // during DisposeAsync() would visibly recreate the path.
