@@ -154,7 +154,7 @@ public sealed class NativePanicTest
     {
         using var op = CreatePanickingOperator();
 
-        var error = Assert.Throws<OpenDALException>(() => SyncOperations[operation](op));
+        var error = Assert.Throws<OpenDALPanicException>(() => SyncOperations[operation](op));
 
         AssertPanic(error, operation);
         op.Write("ok", [1, 2, 3]);
@@ -168,7 +168,7 @@ public sealed class NativePanicTest
         using var op = CreatePanickingOperator();
 
         // Without containment the callback never runs, so bound the wait.
-        var error = await Assert.ThrowsAsync<OpenDALException>(
+        var error = await Assert.ThrowsAsync<OpenDALPanicException>(
             () => AsyncOperations[operation](op).WaitAsync(TimeSpan.FromSeconds(30), CT));
 
         AssertPanic(error, operation);
@@ -185,21 +185,21 @@ public sealed class NativePanicTest
         using (var stream = op.OpenWriteStream("panic-sync"))
         {
             stream.WriteByte(1);
-            Assert.Throws<OpenDALException>(stream.Flush);
+            Assert.Throws<OpenDALPanicException>(stream.Flush);
             stream.Abort();
         }
 
         await using (var stream = op.OpenWriteStream("panic-async"))
         {
             await stream.WriteAsync(new byte[1], CT);
-            await Assert.ThrowsAsync<OpenDALException>(() => stream.FlushAsync(CT));
+            await Assert.ThrowsAsync<OpenDALPanicException>(() => stream.FlushAsync(CT));
             await stream.AbortAsync();
         }
 
         using (var stream = op.OpenWriteStream("panic-dispose"))
         {
             stream.WriteByte(1);
-            Assert.Throws<OpenDALException>(stream.Flush);
+            Assert.Throws<OpenDALPanicException>(stream.Flush);
         }
 
         Assert.False(inner.Exists("panic-sync"));
@@ -215,11 +215,10 @@ public sealed class NativePanicTest
         inner.Write("panic", [1, 2, 3]);
         using var stream = op.OpenReadStream("panic");
 
-        AssertPanic(Assert.Throws<OpenDALException>(() => stream.ReadByte()), "read");
+        AssertPanic(Assert.Throws<OpenDALPanicException>(() => stream.ReadByte()), "read");
 
         // A second read must not report the end of the stream or resume it.
-        var error = Assert.Throws<OpenDALException>(() => stream.ReadByte());
-        Assert.Equal(ErrorCode.Unexpected, error.Code);
+        var error = Assert.Throws<OpenDALPanicException>(() => stream.ReadByte());
         Assert.Contains("unusable", error.Message);
     }
 
@@ -231,7 +230,7 @@ public sealed class NativePanicTest
         inner.Write("panic", new byte[64]);
 
         // The core reads chunks on tasks of its own. Only one of them panics.
-        var error = await Assert.ThrowsAsync<OpenDALException>(
+        var error = await Assert.ThrowsAsync<OpenDALPanicException>(
             () => op.ReadAsync("panic", new ReadOptions { Length = 64, Chunk = 8, Concurrent = 4 }, CT)
                 .WaitAsync(TimeSpan.FromSeconds(30), CT));
 
@@ -254,14 +253,14 @@ public sealed class NativePanicTest
                 return (await op.ReadAsync("ok", cancellationToken: CT)).Length == 3;
             }
 
-            var error = await Assert.ThrowsAsync<OpenDALException>(() => op.StatAsync("panic", cancellationToken: CT));
+            var error = await Assert.ThrowsAsync<OpenDALPanicException>(() => op.StatAsync("panic", cancellationToken: CT));
             return error.Code == ErrorCode.Unexpected;
         })).WaitAsync(TimeSpan.FromSeconds(60), CT);
 
         Assert.All(results, Assert.True);
     }
 
-    private static void AssertPanic(OpenDALException error, string operation)
+    private static void AssertPanic(OpenDALPanicException error, string operation)
     {
         Assert.Equal(ErrorCode.Unexpected, error.Code);
         Assert.Equal($"native code panicked: panic during {operation.Split(' ')[0]}", error.Message);

@@ -69,10 +69,7 @@ fn panic_error(payload: &(dyn Any + Send)) -> OpenDALError {
         .copied()
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("unknown panic payload");
-    OpenDALError::from_error(
-        ErrorCode::Unexpected,
-        format!("native code panicked: {message}"),
-    )
+    OpenDALError::from_error(ErrorCode::Panic, format!("native code panicked: {message}"))
 }
 
 /// An async mutex that rejects further use once a holder has panicked.
@@ -98,7 +95,7 @@ impl<T> PoisonMutex<T> {
         // The mutex orders this load after the store in `PoisonGuard::drop`.
         if self.poisoned.load(Ordering::Relaxed) {
             return Err(OpenDALError::from_error(
-                ErrorCode::Unexpected,
+                ErrorCode::Panic,
                 "the handle is unusable because native code panicked in an earlier call",
             ));
         }

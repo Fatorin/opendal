@@ -74,11 +74,11 @@ Common codes include `NotFound`, `PermissionDenied`, `AlreadyExists`,
 `ConditionNotMatch`, `RateLimited`, and `Unsupported`. Unknown native codes are
 normalized to `ErrorCode.Unexpected`.
 
-A panic in native code also throws `OpenDALException` with
-`ErrorCode.Unexpected`. Its message starts with `native code panicked`. Dispose
-the operator and its streams and create new ones before continuing. Check the
-state of storage before retrying, since the failed operation may have already
-made changes.
+A panic in native code throws `OpenDALPanicException`, a subclass of
+`OpenDALException` whose `Code` is `ErrorCode.Unexpected`. It indicates a bug
+instead of a storage error, so exclude it from retries. Dispose the operator and
+its streams and create new ones before continuing, and check the state of storage,
+since the failed operation may have already made changes.
 
 ## Capability checks {#capability-checks}
 

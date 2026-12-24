@@ -3450,9 +3450,9 @@ mod tests {
         assert_eq!(executor_weak.strong_count(), 0);
     }
 
-    fn assert_unexpected(mut error: OpenDALError, expected: &str) {
+    fn assert_panic(mut error: OpenDALError, expected: &str) {
         assert_eq!(error.has_error, 1);
-        assert_eq!(error.code, ErrorCode::Unexpected as i32);
+        assert_eq!(error.code, ErrorCode::Panic as i32);
         let message = require_cstr(error.message, "message").expect("error message");
         assert!(message.contains(expected), "{message}");
         unsafe { release_c_string(&mut error.message) };
@@ -3471,14 +3471,14 @@ mod tests {
         let stream = operator_output_stream_create(panic_ptr, path.as_ptr(), ptr::null());
         assert_eq!(stream.error.has_error, 0);
         let data = b"data";
-        assert_unexpected(
+        assert_panic(
             operator_output_stream_write(stream.ptr, data.as_ptr(), data.len()).error,
             "panic during write",
         );
-        assert_unexpected(operator_output_stream_close(stream.ptr).error, "unusable");
+        assert_panic(operator_output_stream_close(stream.ptr).error, "unusable");
         // Abort still reaches the backend for cleanup and leaves the stream unusable.
         assert_eq!(operator_output_stream_abort(stream.ptr).error.has_error, 0);
-        assert_unexpected(operator_output_stream_close(stream.ptr).error, "unusable");
+        assert_panic(operator_output_stream_close(stream.ptr).error, "unusable");
 
         let exists = operator_exists(op_ptr, path.as_ptr());
         assert_eq!((exists.error.has_error, exists.value), (0, 0));
@@ -3501,11 +3501,11 @@ mod tests {
 
         let lister = operator_lister_create(panic_ptr, c"panic/".as_ptr(), ptr::null());
         assert_eq!(lister.error.has_error, 0);
-        assert_unexpected(
+        assert_panic(
             operator_lister_next(lister.ptr, 10).error,
             "panic during list",
         );
-        assert_unexpected(operator_lister_next(lister.ptr, 10).error, "unusable");
+        assert_panic(operator_lister_next(lister.ptr, 10).error, "unusable");
 
         unsafe {
             operator_lister_free(lister.ptr);

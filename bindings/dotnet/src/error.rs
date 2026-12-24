@@ -62,6 +62,9 @@ impl OpenDALError {
 ///
 /// The numeric values are part of the FFI contract and must stay stable.
 pub enum ErrorCode {
+    /// A caught panic. The managed side throws `OpenDALPanicException` for it
+    /// instead of exposing it as a public error code.
+    Panic = -1,
     Unexpected = 0,
     Unsupported = 1,
     ConfigInvalid = 2,

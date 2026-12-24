@@ -75,7 +75,7 @@ internal sealed class ReadBuffer : IDisposable
         var error = result.GetError();
         if (error.IsError)
         {
-            var exception = new OpenDALException(error);
+            var exception = OpenDALException.FromError(error);
             result.Release();
             throw exception;
         }
