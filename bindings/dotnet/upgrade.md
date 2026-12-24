@@ -62,6 +62,18 @@ For sequential reads, leave `ReadOptions.Chunk` unset. The layer acquires
 quota as it delivers bytes and can stream ranges larger than `Burst`.
 See the [core throttle migration](https://github.com/apache/opendal/blob/main/core/core/src/docs/upgrade.md#throttlelayer-read-admission).
 
+## Failed stream reads
+
+Reading an `OperatorInputStream` again after an error still retries a request
+that the service rejected. If a transfer breaks off and cannot continue, the
+error now repeats. The stream previously reported the end of the data, so a
+truncated read could look complete. To continue after a broken transfer, add a
+`RetryLayer` or set `ReadOptions.Chunk`.
+
+Overlapping reads from several threads now run one after another. They could
+previously lose data. Disposing the stream makes a pending read throw
+`ObjectDisposedException`.
+
 ## Cancellation
 
 Canceling a `CancellationToken` now stops the native operation, including its

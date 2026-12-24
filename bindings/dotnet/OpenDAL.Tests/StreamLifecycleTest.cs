@@ -17,7 +17,9 @@
  * under the License.
  */
 
+using System.Buffers;
 using System.Runtime.CompilerServices;
+using System.Text;
 using OpenDAL.Layer;
 using OpenDAL.Options;
 
@@ -113,6 +115,176 @@ public sealed class StreamLifecycleTest
         Assert.Equal("56789"u8.ToArray(), buffer[..5]);
         var error = await Assert.ThrowsAsync<OpenDALException>(() => input.ReadAsync(buffer, 0, buffer.Length, CT));
         Assert.Equal(ErrorCode.NotFound, error.Code);
+    }
+
+    [Theory]
+    [InlineData(false, "")]
+    [InlineData(false, "data")]
+    [InlineData(true, "")]
+    [InlineData(true, "data")]
+    public async Task InputStream_FailedRequest_IsRetriedByTheNextRead(bool useAsync, string content)
+    {
+        using var op = new Operator("memory");
+        using var input = op.OpenReadStream("target");
+        using var received = new MemoryStream();
+
+        var error = await Assert.ThrowsAsync<OpenDALException>(() => CopyAsync(input, received, useAsync));
+        Assert.Equal(ErrorCode.NotFound, error.Code);
+
+        op.Write("target", Encoding.ASCII.GetBytes(content));
+        await CopyAsync(input, received, useAsync);
+
+        Assert.Equal(content, Encoding.ASCII.GetString(received.ToArray()));
+    }
+
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(false, 4L)]
+    [InlineData(true, null)]
+    [InlineData(true, 4L)]
+    public async Task InputStream_TruncatedData_KeepsFailingInsteadOfEnding(bool useAsync, long? chunk)
+    {
+        using var op = new Operator("memory");
+        op.Write("short", [1, 2, 3, 4, 5]);
+        using var input = op.OpenReadStream("short", new ReadOptions { Length = 100, Chunk = chunk, Concurrent = 2 });
+
+        // A caller that reads on after the error must not take the 5 bytes for
+        // the whole range. The copy also has to show the error itself.
+        for (var i = 0; i < 3; i++)
+        {
+            var error = await Assert.ThrowsAsync<OpenDALException>(() => CopyAsync(input, Stream.Null, useAsync));
+            Assert.Equal(ErrorCode.Unexpected, error.Code);
+        }
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task InputStream_OverlappingReads_WaitForTheirTurnAndLoseNothing()
+    {
+        // Each reader takes 4-byte records. A chunk holds one of them or several, so the
+        // readers compete for whole chunks and also share them.
+        const int recordSize = 4;
+        using var op = new Operator("memory");
+        op.Write("source", Enumerable.Range(0, 2_000).SelectMany(BitConverter.GetBytes).ToArray());
+        for (var round = 0; round < 20; round++)
+        {
+            using var input = op.OpenReadStream("source", new ReadOptions { Chunk = (round % 2 == 0 ? 1 : 6) * recordSize });
+            var received = await Task.WhenAll(Enumerable.Range(0, 6).Select(reader => Task.Run(
+                async () =>
+                {
+                    var records = new List<int>();
+                    var buffer = new byte[recordSize];
+                    while ((reader % 2 == 0 ? input.Read(buffer) : await input.ReadAsync(buffer, CT)) > 0)
+                    {
+                        records.Add(BitConverter.ToInt32(buffer));
+                    }
+
+                    // The end of the data is final.
+                    Assert.Equal(0, input.Read(buffer));
+                    return records;
+                },
+                CT)));
+
+            Assert.Equal(Enumerable.Range(0, 2_000), received.SelectMany(records => records).Order());
+        }
+    }
+
+    [Fact]
+    public async Task InputStream_DisposeDuringPendingRead_FailsAllReads()
+    {
+        using var op = new Operator("memory");
+        op.Write("source", [1, 2, 3, 4]);
+        using var throttled = op.WithLayer(new ThrottleLayer(bandwidth: 4, burst: 4));
+
+        // This uses up the burst, so the next read stays pending for a second.
+        Assert.Equal(4, throttled.Read("source").Length);
+        var input = throttled.OpenReadStream("source");
+        var pending = input.ReadAsync(new byte[4], 0, 4, CT);
+        var waiting = input.ReadAsync(new byte[4], 0, 4, CT);
+        using var cts = new CancellationTokenSource();
+        var canceled = input.ReadAsync(new byte[4], 0, 4, cts.Token);
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled);
+        Assert.False(pending.IsCompleted);
+
+        input.Dispose();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => pending);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => waiting);
+    }
+
+    [Fact]
+    public async Task InputStream_UnwritableDestination_KeepsTheData()
+    {
+        using var op = new Operator("memory");
+        op.Write("source", [1, 2, 3, 4]);
+        using var input = op.OpenReadStream("source");
+        using var destination = new HookedMemory(beforeCopy: () => throw new NotSupportedException());
+        await Assert.ThrowsAsync<NotSupportedException>(() => input.ReadAsync(destination.Memory, CT).AsTask());
+
+        var buffer = new byte[4];
+        Assert.Equal(4, await input.ReadAsync(buffer, CT));
+        Assert.Equal([1, 2, 3, 4], buffer);
+    }
+
+    [Fact]
+    public async Task InputStream_ReadBeforeAnotherOneCopies_DoesNotTakeItsChunk()
+    {
+        using var op = new Operator("memory");
+        op.Write("source", [1, 2, 3, 4, 5, 6, 7, 8]);
+        using var input = op.OpenReadStream("source", new ReadOptions { Chunk = 4 });
+        var other = new byte[4];
+        Task<int>? otherRead = null;
+        using var destination = new HookedMemory(beforeCopy: () => otherRead = input.ReadAsync(other, CT).AsTask());
+
+        Assert.Equal(4, await input.ReadAsync(destination.Memory, CT));
+        Assert.Equal(4, await otherRead!);
+        Assert.Equal([1, 2, 3, 4], destination.Buffer);
+        Assert.Equal([5, 6, 7, 8], other);
+    }
+
+    private static async Task CopyAsync(OperatorInputStream input, Stream destination, bool useAsync)
+    {
+        if (useAsync)
+        {
+            await input.CopyToAsync(destination, CT);
+        }
+        else
+        {
+            input.CopyTo(destination);
+        }
+    }
+
+    /// <summary>
+    /// Runs code after a read has fetched a chunk, but before it copies the chunk.
+    /// </summary>
+    private sealed class HookedMemory(Action beforeCopy) : MemoryManager<byte>
+    {
+        private int accesses;
+
+        public byte[] Buffer { get; } = new byte[4];
+
+        public override Memory<byte> Memory => CreateMemory(Buffer.Length);
+
+        public override Span<byte> GetSpan()
+        {
+            // A read looks for buffered data twice before it fetches a chunk.
+            if (++accesses == 3)
+            {
+                beforeCopy();
+            }
+
+            return Buffer;
+        }
+
+        public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+
+        public override void Unpin()
+        {
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+        }
     }
 
     [Fact]

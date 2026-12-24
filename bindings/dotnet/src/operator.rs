@@ -1342,8 +1342,55 @@ pub extern "C" fn operator_input_stream_create(
 struct InputStream {
     // Declare `inner` before `executor` so the stream drops before the last
     // `Arc<Executor>` shuts down its Tokio runtime.
-    inner: Arc<Mutex<opendal::FuturesBytesStream>>,
+    inner: Arc<Mutex<InputBytes>>,
     executor: Arc<Executor>,
+}
+
+/// Byte stream that does not pass off a broken read as complete.
+///
+/// After an error, the core stream either retries or only reports the end of the
+/// data. This stream fails again in the second case.
+struct InputBytes {
+    inner: opendal::FuturesBytesStream,
+    opened: bool,
+    /// The last error since the request was opened, until more data arrives.
+    failure: Option<(opendal::ErrorKind, String)>,
+}
+
+impl InputBytes {
+    async fn next(&mut self) -> Option<std::io::Result<bytes::Bytes>> {
+        if !self.opened {
+            // The core stream opens a failed request again, so the end of the
+            // data is then real, for example for an empty object.
+            match self.inner.metadata().await {
+                Err(error) if error.kind() != opendal::ErrorKind::Unsupported => {
+                    return Some(Err(std::io::Error::other(error)));
+                }
+                _ => self.opened = true,
+            }
+        }
+
+        match self.inner.next().await {
+            Some(Ok(bytes)) => {
+                self.failure = None;
+                Some(Ok(bytes))
+            }
+            Some(Err(error)) => {
+                let kind = error
+                    .get_ref()
+                    .and_then(|error| error.downcast_ref::<opendal::Error>())
+                    .map_or(opendal::ErrorKind::Unexpected, |error| error.kind());
+                self.failure = Some((kind, error.to_string()));
+                Some(Err(error))
+            }
+            None => self.failure.as_ref().map(|(kind, message)| {
+                Err(std::io::Error::other(opendal::Error::new(
+                    *kind,
+                    format!("the stream cannot continue after a failed read: {message}"),
+                )))
+            }),
+        }
+    }
 }
 
 fn require_input_stream<'a>(stream: *mut c_void) -> Result<&'a InputStream, OpenDALError> {
@@ -1415,7 +1462,12 @@ fn operator_input_stream_create_inner(
     let stream = executor
         .block_on(async move {
             let reader = stream_op.reader_options(&path, reader_options).await?;
-            reader.into_bytes_stream(range).await
+            Ok(InputBytes {
+                inner: reader.into_bytes_stream(range).await?,
+                // Chunked reads already know that there is data to expect.
+                opened: options.chunk.is_some(),
+                failure: None,
+            })
         })
         .map_err(OpenDALError::from_opendal_error)?;
 
