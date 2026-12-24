@@ -428,13 +428,34 @@ public sealed class StreamLifecycleTest
 
         // The abort runs after the pending native write, so the file is still there.
         Assert.Single(files.Staged);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(CT);
-        timeout.CancelAfter(TimeSpan.FromSeconds(30));
-        while (files.Staged.Any())
+        await files.WaitForCleanupAsync();
+        Assert.Equal(StagedFiles.Committed, files.Op.Read(StagedFiles.Path));
+    }
+
+    [Theory]
+    [InlineData(nameof(Stream.WriteAsync))]
+    [InlineData(nameof(Stream.FlushAsync))]
+    [InlineData(nameof(OperatorOutputStream.CompleteAsync))]
+    public async Task OutputStream_CanceledBeforeCall_DisposeDoesNotCommitPartialWrite(string method)
+    {
+        using var files = new StagedFiles();
+        var canceled = new CancellationToken(canceled: true);
+
+        await using (var output = files.Op.OpenWriteStream(StagedFiles.Path))
         {
-            await Task.Delay(50, timeout.Token);
+            await output.WriteAsync("part"u8.ToArray(), CT);
+            await output.FlushAsync(CT);
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => method switch
+            {
+                nameof(Stream.WriteAsync) => output.WriteAsync(new byte[1], canceled).AsTask(),
+                nameof(Stream.FlushAsync) => output.FlushAsync(canceled),
+                _ => output.CompleteAsync(canceled),
+            });
+            Assert.False(output.CanWrite);
         }
 
+        await files.WaitForCleanupAsync();
         Assert.Equal(StagedFiles.Committed, files.Op.Read(StagedFiles.Path));
     }
 
@@ -465,6 +486,16 @@ public sealed class StreamLifecycleTest
         public Operator Op { get; }
 
         public IEnumerable<FileInfo> Staged => staging.EnumerateFiles();
+
+        public async Task WaitForCleanupAsync()
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(CT);
+            timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            while (Staged.Any())
+            {
+                await Task.Delay(50, timeout.Token);
+            }
+        }
 
         public void Dispose()
         {

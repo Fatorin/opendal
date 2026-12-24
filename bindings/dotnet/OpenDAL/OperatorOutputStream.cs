@@ -59,8 +59,8 @@ public sealed class OperatorOutputStream : Stream
         // A native write failed. Disposal aborts the unfinished write.
         WriteFailed,
 
-        // A native write was canceled and may still be running. Disposal aborts
-        // the unfinished write in the background.
+        // The caller canceled the write, and a native write may still be running.
+        // Disposal aborts the unfinished write in the background.
         WriteCanceled,
 
         // A close or an explicit abort failed or was canceled. Disposal only
@@ -143,7 +143,7 @@ public sealed class OperatorOutputStream : Stream
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default)
     {
         ThrowIfNotWritable();
-        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfCanceled(cancellationToken);
 
         while (!source.IsEmpty)
         {
@@ -181,7 +181,7 @@ public sealed class OperatorOutputStream : Stream
     public override async Task FlushAsync(CancellationToken cancellationToken)
     {
         ThrowIfNotWritable();
-        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfCanceled(cancellationToken);
         await FlushBufferedAsync(cancellationToken).ConfigureAwait(false);
         var result = NativeMethods.operator_output_stream_flush(handle);
         Operator.ThrowIfErrorAndRelease(result);
@@ -223,7 +223,7 @@ public sealed class OperatorOutputStream : Stream
     public async Task CompleteAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfNotWritable();
-        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfCanceled(cancellationToken);
         await FlushBufferedAsync(cancellationToken).ConfigureAwait(false);
 
         var context = AsyncStateRegistry.Register<bool>(out var state);
@@ -420,7 +420,21 @@ public sealed class OperatorOutputStream : Stream
         if (writeState != WriteState.Open)
         {
             throw new InvalidOperationException(
-                "The stream no longer accepts writes after a failed flush, close, or abort.");
+                "The stream no longer accepts writes after a cancellation or a failed flush, close, or abort.");
+        }
+    }
+
+    /// <summary>
+    /// Ends the write if the caller already canceled it. Otherwise disposal would
+    /// commit the bytes written so far as a complete object.
+    /// </summary>
+    private void ThrowIfCanceled(CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            writeState = WriteState.WriteCanceled;
+            buffered = 0;
+            cancellationToken.ThrowIfCancellationRequested();
         }
     }
 

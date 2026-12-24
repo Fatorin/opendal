@@ -27,6 +27,10 @@ the unfinished upload. It sends no such request after a failed `Complete` or
 `CompleteAsync`, because the service may have committed the object. Call `Abort`
 or `AbortAsync` to clean up in that case.
 
+Passing an already canceled token to `WriteAsync`, `FlushAsync`, or
+`CompleteAsync` now cancels the whole write. The stream rejects further writes,
+and disposal no longer commits the bytes written so far.
+
 ## Full-file checksum metadata
 
 `Metadata.Checksum` returns an optional `(string Algorithm, byte[] Value)`

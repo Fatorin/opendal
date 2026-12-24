@@ -134,9 +134,10 @@ Disposing an open stream also completes the write and throws if that fails. If
 you fail to produce the data, call `AbortAsync` (or `Abort`) first, since
 disposal would commit the bytes written so far.
 
-After a failed or canceled write, disposal asks the service to clean up the
-unfinished upload. It does not do so after a failed `CompleteAsync`, because the
-service may have committed the object. Call `AbortAsync` to clean up in that case.
+After a failed or canceled write, the stream rejects further writes, and
+disposal asks the service to clean up the unfinished upload. It does not do so
+after a failed `CompleteAsync`, because the service may have committed the
+object. Call `AbortAsync` to clean up in that case.
 
 `OpenWriteStream` also accepts a `bufferSize` argument that controls how much is
 buffered before flushing to the backend.
