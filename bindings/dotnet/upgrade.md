@@ -41,6 +41,13 @@ the stream open, so call `Abort` or `AbortAsync` in that case.
 A second write that overlaps a running call is rejected and ends the whole write.
 Errors after a failure carry the first one as `InnerException`.
 
+## Failed stream reads
+
+After a read fails, reading an `OperatorInputStream` again still retries it. If
+the native stream cannot continue, the error now repeats. The stream previously
+reported the end of the data, so a truncated read could look complete. A read
+that overlaps a pending one is rejected.
+
 ## Capabilities and storage hints
 
 Read `op.Info.Hints.Shared` in place of `op.Info.Capability.Shared`.

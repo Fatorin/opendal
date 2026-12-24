@@ -17,6 +17,7 @@
  * under the License.
  */
 
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using OpenDAL.Layer;
 using OpenDAL.Options;
@@ -113,6 +114,152 @@ public sealed class StreamLifecycleTest
         Assert.Equal("56789"u8.ToArray(), buffer[..5]);
         var error = await Assert.ThrowsAsync<OpenDALException>(() => input.ReadAsync(buffer, 0, buffer.Length, CT));
         Assert.Equal(ErrorCode.NotFound, error.Code);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InputStream_TruncatedReadRepeatsItsErrorInsteadOfEnding(bool useAsync)
+    {
+        using var op = new Operator("memory");
+        op.Write("short", [1, 2, 3, 4, 5]);
+        using var input = op.OpenReadStream("short", new ReadOptions { Length = 100 });
+        var buffer = new byte[16];
+        Assert.Equal(5, input.Read(buffer, 0, buffer.Length));
+
+        // The object is shorter than the requested range. A caller that reads on
+        // after the error must not take the 5 bytes for the whole range.
+        for (var i = 0; i < 2; i++)
+        {
+            var error = useAsync
+                ? await Assert.ThrowsAsync<OpenDALException>(() => input.ReadAsync(buffer, 0, buffer.Length, CT))
+                : Assert.Throws<OpenDALException>(() => input.Read(buffer, 0, buffer.Length));
+            Assert.Contains("too little data", error.Message);
+        }
+
+        // Stream helpers check CanRead first, which must not hide the error.
+        Assert.Throws<OpenDALException>(() => input.CopyTo(Stream.Null));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InputStream_ReadAfterTemporaryErrorContinues(bool useAsync)
+    {
+        var content = "abcdefghijkl"u8.ToArray();
+        var failed = false;
+        using var server = new LoopbackServer(request =>
+        {
+            var range = request.Headers["Range"].Split('=')[1].Split('-').Select(int.Parse).ToArray();
+            if (range[0] == 4 && !failed)
+            {
+                failed = true;
+                return Task.FromResult(new LoopbackServer.Response(503));
+            }
+
+            return Task.FromResult(new LoopbackServer.Response(
+                206,
+                content[range[0]..(range[1] + 1)],
+                ("Content-Range", $"bytes {range[0]}-{range[1]}/{content.Length}")));
+        });
+        using var op = new Operator("http", new Dictionary<string, string> { ["endpoint"] = server.Endpoint });
+        using var input = op.OpenReadStream("target", new ReadOptions { Length = content.Length, Chunk = 4 });
+
+        var received = new MemoryStream();
+        if (useAsync)
+        {
+            await Assert.ThrowsAsync<OpenDALException>(() => input.CopyToAsync(received, CT));
+            await input.CopyToAsync(received, CT);
+        }
+        else
+        {
+            Assert.Throws<OpenDALException>(() => input.CopyTo(received));
+            input.CopyTo(received);
+        }
+
+        Assert.Equal(content, received.ToArray());
+    }
+
+    [Fact]
+    public async Task InputStream_DisposeDuringPendingRead_FailsTheRead()
+    {
+        using var op = new Operator("memory");
+        using var throttled = ExhaustedThrottle(op);
+        var input = throttled.OpenReadStream("source");
+        var read = input.ReadAsync(new byte[4], 0, 4, CT);
+        input.Dispose();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => read);
+    }
+
+    [Fact]
+    public async Task InputStream_ReadDuringPendingRead_IsRejected()
+    {
+        using var op = new Operator("memory");
+        using var throttled = ExhaustedThrottle(op);
+        using var input = throttled.OpenReadStream("source");
+        var buffer = new byte[4];
+        var read = input.ReadAsync(buffer, 0, 4, CT);
+
+        // Both reads would fetch a chunk, and one of them would be lost.
+        Assert.Throws<InvalidOperationException>(() => input.ReadByte());
+
+        Assert.Equal(4, await read);
+        Assert.Equal([1, 2, 3, 4], buffer);
+        Assert.Equal(-1, input.ReadByte());
+    }
+
+    [Fact]
+    public async Task InputStream_UnwritableDestination_KeepsTheChunk()
+    {
+        using var op = new Operator("memory");
+        using var throttled = ExhaustedThrottle(op);
+        using var input = throttled.OpenReadStream("source");
+        using var destination = new RevocableMemory();
+        var read = input.ReadAsync(destination.Memory, CT).AsTask();
+        destination.Revoke();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => read);
+
+        var buffer = new byte[4];
+        Assert.Equal(4, await input.ReadAsync(buffer, 0, 4, CT));
+        Assert.Equal([1, 2, 3, 4], buffer);
+    }
+
+    /// <summary>
+    /// Creates an operator whose next read of "source" stays pending for a second.
+    /// </summary>
+    private static Operator ExhaustedThrottle(Operator op)
+    {
+        op.Write("source", [1, 2, 3, 4]);
+        var throttled = op.WithLayer(new ThrottleLayer(bandwidth: 4, burst: 4));
+        Assert.Equal(4, throttled.Read("source").Length);
+        return throttled;
+    }
+
+    private sealed class RevocableMemory : MemoryManager<byte>
+    {
+        private readonly byte[] buffer = new byte[4];
+        private bool revoked;
+
+        public override Memory<byte> Memory => CreateMemory(buffer.Length);
+
+        public void Revoke() => revoked = true;
+
+        public override Span<byte> GetSpan()
+        {
+            ObjectDisposedException.ThrowIf(revoked, this);
+            return buffer;
+        }
+
+        public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+
+        public override void Unpin()
+        {
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+        }
     }
 
     [Fact]

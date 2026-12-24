@@ -17,6 +17,7 @@
  * under the License.
  */
 
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using OpenDAL.Interop.Result;
 
@@ -50,12 +51,22 @@ internal sealed class InputStreamHandle : SafeHandle
 public sealed class OperatorInputStream : Stream
 {
     private readonly InputStreamHandle handle;
+
+    // Guards `disposed`, `fetching`, and the current chunk. Disposal can run while
+    // a read is pending, for example after a timeout, and it frees the chunk.
+    private readonly object chunkLock = new();
     private bool disposed;
     private bool abandoned;
+    private bool fetching;
+
+    // The last failed fetch. Reading again retries it, but after some failures the
+    // native stream only reports the end of the data. The failure then repeats, so
+    // that a truncated read does not look complete.
+    private Exception? failure;
 
     // Current native chunk. Keeping the native handle instead of a managed
     // copy lets Read copy each byte exactly once, straight into the caller's
-    // destination. Released once fully consumed, on EOF, or on dispose.
+    // destination. Released once fully consumed or on dispose.
     private OpenDALReadResult? currentChunk;
     private nuint chunkOffset;
 
@@ -98,35 +109,28 @@ public sealed class OperatorInputStream : Stream
     public override int Read(Span<byte> destination)
     {
         ThrowIfDisposed();
-
-        var totalRead = 0;
-        while (destination.Length > 0)
+        if (destination.IsEmpty)
         {
-            if (currentChunk is null || chunkOffset >= currentChunk.Value.Buffer.Len)
-            {
-                ReleaseCurrentChunk();
-                if (totalRead > 0)
-                {
-                    return totalRead;
-                }
-
-                if (!AcceptChunk(NativeMethods.operator_input_stream_read_next(handle)))
-                {
-                    break;
-                }
-            }
-
-            var copied = CopyFromCurrentChunk(destination);
-            if (copied == 0)
-            {
-                break;
-            }
-
-            destination = destination[copied..];
-            totalRead += copied;
+            return 0;
         }
 
-        return totalRead;
+        var copied = CopyFromCurrentChunk(destination);
+        return copied > 0 ? copied : ReadNextChunk(destination);
+    }
+
+    private int ReadNextChunk(Span<byte> destination)
+    {
+        BeginFetch();
+        try
+        {
+            AcceptChunk(NativeMethods.operator_input_stream_read_next(handle));
+        }
+        finally
+        {
+            EndFetch();
+        }
+
+        return CopyFromCurrentChunk(destination);
     }
 
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
@@ -139,35 +143,28 @@ public sealed class OperatorInputStream : Stream
     {
         ThrowIfDisposed();
         cancellationToken.ThrowIfCancellationRequested();
-
-        var totalRead = 0;
-        while (!destination.IsEmpty)
+        if (destination.IsEmpty)
         {
-            if (currentChunk is null || chunkOffset >= currentChunk.Value.Buffer.Len)
-            {
-                ReleaseCurrentChunk();
-                if (totalRead > 0)
-                {
-                    return totalRead;
-                }
-
-                if (!AcceptChunk(await FetchNextChunkAsync(cancellationToken).ConfigureAwait(false)))
-                {
-                    break;
-                }
-            }
-
-            var copied = CopyFromCurrentChunk(destination.Span);
-            if (copied == 0)
-            {
-                break;
-            }
-
-            destination = destination[copied..];
-            totalRead += copied;
+            return 0;
         }
 
-        return totalRead;
+        var copied = CopyFromCurrentChunk(destination.Span);
+        if (copied > 0)
+        {
+            return copied;
+        }
+
+        BeginFetch();
+        try
+        {
+            AcceptChunk(await FetchNextChunkAsync(cancellationToken).ConfigureAwait(false));
+        }
+        finally
+        {
+            EndFetch();
+        }
+
+        return CopyFromCurrentChunk(destination.Span);
     }
 
     /// <summary>
@@ -182,30 +179,18 @@ public sealed class OperatorInputStream : Stream
     /// </remarks>
     private async ValueTask<OpenDALReadResult> FetchNextChunkAsync(CancellationToken cancellationToken)
     {
-        var context = AsyncStateRegistry.Register<OpenDALReadResult>(out var state);
-        OpenDALResult submit;
-        unsafe
-        {
-            submit = NativeMethods.operator_input_stream_read_next_async(
-                handle, &Operator.OnReadResultRetained, context);
-        }
-
         try
         {
-            Operator.ThrowIfErrorAndRelease(submit);
+            return await Operator.SubmitAsyncOperation<OpenDALReadResult>(context =>
+            {
+                unsafe
+                {
+                    return NativeMethods.operator_input_stream_read_next_async(
+                        handle, &Operator.OnReadResultRetained, context);
+                }
+            }, cancellationToken).ConfigureAwait(false);
         }
-        catch
-        {
-            AsyncStateRegistry.Unregister(context);
-            throw;
-        }
-
-        state.BindCancellation(cancellationToken);
-        try
-        {
-            return await state.Completion.Task.ConfigureAwait(false);
-        }
-        catch
+        catch (OperationCanceledException)
         {
             // The native position may already sit past a chunk this caller
             // never received. Poison the stream instead of silently skipping
@@ -216,35 +201,92 @@ public sealed class OperatorInputStream : Stream
     }
 
     /// <summary>
-    /// Takes ownership of a fetched chunk, releasing empty results.
+    /// Claims the native stream for one fetch. A caller can stop waiting for a read
+    /// and start another one, which would lose the chunk of the first.
     /// </summary>
-    /// <returns><see langword="false"/> on EOF.</returns>
-    private bool AcceptChunk(OpenDALReadResult next)
+    private void BeginFetch()
+    {
+        lock (chunkLock)
+        {
+            if (fetching)
+            {
+                throw new InvalidOperationException("Another read is still running on this stream.");
+            }
+
+            fetching = true;
+        }
+    }
+
+    private void EndFetch()
+    {
+        lock (chunkLock)
+        {
+            fetching = false;
+        }
+    }
+
+    /// <summary>
+    /// Takes ownership of a fetched chunk. An empty result at the end of the data
+    /// leaves the stream without a current chunk.
+    /// </summary>
+    private void AcceptChunk(OpenDALReadResult next)
     {
         var error = next.GetError();
         if (error.IsError)
         {
             var exception = new OpenDALException(error);
             next.Release();
+
+            failure = exception;
             throw exception;
         }
 
         if (next.Buffer.Handle == IntPtr.Zero || next.Buffer.Len == 0)
         {
             next.Release();
-            return false;
+            if (failure is not null)
+            {
+                ExceptionDispatchInfo.Throw(failure);
+            }
+
+            return;
         }
 
-        currentChunk = next;
-        chunkOffset = 0;
-        return true;
+        lock (chunkLock)
+        {
+            if (disposed)
+            {
+                // Nothing would release a chunk stored after disposal.
+                next.Release();
+                throw new ObjectDisposedException(GetType().FullName);
+            }
+
+            failure = null;
+            currentChunk = next;
+            chunkOffset = 0;
+        }
     }
 
+    /// <returns>The number of bytes copied, or 0 without a current chunk.</returns>
     private int CopyFromCurrentChunk(Span<byte> destination)
     {
-        var copied = currentChunk!.Value.Buffer.CopyTo(chunkOffset, destination);
-        chunkOffset += (nuint)copied;
-        return copied;
+        lock (chunkLock)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (currentChunk is not { } chunk)
+            {
+                return 0;
+            }
+
+            var copied = chunk.Buffer.CopyTo(chunkOffset, destination);
+            chunkOffset += (nuint)copied;
+            if (chunkOffset >= chunk.Buffer.Len)
+            {
+                ReleaseCurrentChunk();
+            }
+
+            return copied;
+        }
     }
 
     private void ReleaseCurrentChunk()
@@ -294,13 +336,16 @@ public sealed class OperatorInputStream : Stream
 
     protected override void Dispose(bool disposing)
     {
-        if (!disposed)
+        lock (chunkLock)
         {
-            disposed = true;
-            ReleaseCurrentChunk();
-            if (disposing)
+            if (!disposed)
             {
-                handle.Dispose();
+                disposed = true;
+                ReleaseCurrentChunk();
+                if (disposing)
+                {
+                    handle.Dispose();
+                }
             }
         }
 
