@@ -22,6 +22,7 @@ use crate::entry::entry_list_free;
 use crate::error::OpenDALError;
 use crate::metadata::{OpendalMetadata, metadata_release_fields};
 use crate::operator::operator_info_free;
+use crate::panic::catch_release_panic;
 use crate::presign::presigned_request_free;
 use crate::utils::release_c_string;
 
@@ -223,7 +224,7 @@ fn release_error_message(error: &mut OpenDALError) {
 /// payload pointer carried by result structs.
 #[unsafe(no_mangle)]
 pub extern "C" fn opendal_error_release(mut error: OpenDALError) {
-    release_error_message(&mut error);
+    catch_release_panic(|| release_error_message(&mut error));
 }
 
 /// Release an operator-info result payload and its error message.
@@ -235,13 +236,15 @@ pub extern "C" fn opendal_error_release(mut error: OpenDALError) {
 /// - The payload pointer must not be used after this call.
 #[unsafe(no_mangle)]
 pub extern "C" fn opendal_operator_info_result_release(mut result: OpendalOperatorInfoResult) {
-    if !result.ptr.is_null() {
-        unsafe {
-            operator_info_free(result.ptr.cast());
+    catch_release_panic(|| {
+        if !result.ptr.is_null() {
+            unsafe {
+                operator_info_free(result.ptr.cast());
+            }
         }
-    }
 
-    release_error_message(&mut result.error);
+        release_error_message(&mut result.error);
+    });
 }
 
 /// Release a metadata result payload and its error message.
@@ -254,13 +257,15 @@ pub extern "C" fn opendal_operator_info_result_release(mut result: OpendalOperat
 /// - The payload pointer must not be used after this call.
 #[unsafe(no_mangle)]
 pub extern "C" fn opendal_metadata_result_release(mut result: OpendalMetadataResult) {
-    if !result.ptr.is_null() {
-        unsafe {
-            metadata_free(result.ptr.cast());
+    catch_release_panic(|| {
+        if !result.ptr.is_null() {
+            unsafe {
+                metadata_free(result.ptr.cast());
+            }
         }
-    }
 
-    release_error_message(&mut result.error);
+        release_error_message(&mut result.error);
+    });
 }
 
 /// Release an entry-list result payload and its error message.
@@ -273,13 +278,15 @@ pub extern "C" fn opendal_metadata_result_release(mut result: OpendalMetadataRes
 /// - The payload pointer must not be used after this call.
 #[unsafe(no_mangle)]
 pub extern "C" fn opendal_entry_list_result_release(mut result: OpendalEntryListResult) {
-    if !result.ptr.is_null() {
-        unsafe {
-            entry_list_free(result.ptr.cast());
+    catch_release_panic(|| {
+        if !result.ptr.is_null() {
+            unsafe {
+                entry_list_free(result.ptr.cast());
+            }
         }
-    }
 
-    release_error_message(&mut result.error);
+        release_error_message(&mut result.error);
+    });
 }
 
 /// Release a read result buffer and its error message.
@@ -291,11 +298,13 @@ pub extern "C" fn opendal_entry_list_result_release(mut result: OpendalEntryList
 /// - The buffer must not be accessed after this call.
 #[unsafe(no_mangle)]
 pub extern "C" fn opendal_read_result_release(mut result: OpendalReadResult) {
-    unsafe {
-        read_buffer_free(result.buffer.handle);
-    }
+    catch_release_panic(|| {
+        unsafe {
+            read_buffer_free(result.buffer.handle);
+        }
 
-    release_error_message(&mut result.error);
+        release_error_message(&mut result.error);
+    });
 }
 
 /// Release a presigned-request result payload and its error message.
@@ -310,11 +319,13 @@ pub extern "C" fn opendal_read_result_release(mut result: OpendalReadResult) {
 pub extern "C" fn opendal_presigned_request_result_release(
     mut result: OpendalPresignedRequestResult,
 ) {
-    if !result.ptr.is_null() {
-        unsafe {
-            presigned_request_free(result.ptr.cast());
+    catch_release_panic(|| {
+        if !result.ptr.is_null() {
+            unsafe {
+                presigned_request_free(result.ptr.cast());
+            }
         }
-    }
 
-    release_error_message(&mut result.error);
+        release_error_message(&mut result.error);
+    });
 }

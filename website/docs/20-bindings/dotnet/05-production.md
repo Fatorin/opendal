@@ -74,6 +74,12 @@ Common codes include `NotFound`, `PermissionDenied`, `AlreadyExists`,
 `ConditionNotMatch`, `RateLimited`, and `Unsupported`. Unknown native codes are
 normalized to `ErrorCode.Unexpected`.
 
+A panic in native code also throws `OpenDALException` with
+`ErrorCode.Unexpected`. Its message starts with `native code panicked`. Dispose
+the operator and its streams and create new ones before continuing. Check the
+state of storage before retrying, since the failed operation may have already
+made changes.
+
 ## Capability checks {#capability-checks}
 
 Not every service supports every operation. Query what a backend can do through

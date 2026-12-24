@@ -28,6 +28,7 @@ use crate::{
         OpendalRenameOptions, OpendalRestoreOptions, OpendalStatOptions, OpendalWriteOptions,
         read_options, read_path_options,
     },
+    panic::{PoisonMutex, catch_panic, catch_panic_async, catch_release_panic},
     presign::into_presigned_request_ptr,
     result::{
         OpendalBoolResult, OpendalEntryListResult, OpendalMetadataResult,
@@ -52,7 +53,6 @@ use std::os::raw::c_char;
 use std::sync::Arc;
 use std::time::Duration;
 
-use asyncband::mutex::Mutex;
 use futures::StreamExt;
 
 use crate::executor::Executor;
@@ -74,7 +74,7 @@ pub(crate) struct OperatorHandle {
 
 impl OperatorHandle {
     /// Build a handle around a derived operator (layered or duplicated), keeping the same executor.
-    fn with_operator(&self, op: opendal::Operator) -> OperatorHandle {
+    pub(crate) fn with_operator(&self, op: opendal::Operator) -> OperatorHandle {
         OperatorHandle {
             op,
             executor: self.executor.clone(),
@@ -82,7 +82,7 @@ impl OperatorHandle {
     }
 
     /// Clone the inner opendal operator into an owned value, e.g. to move it into a spawned task.
-    fn operator(&self) -> opendal::Operator {
+    pub(crate) fn operator(&self) -> opendal::Operator {
         self.op.clone()
     }
 }
@@ -126,7 +126,9 @@ pub unsafe extern "C" fn operator_construct(
     option_len: usize,
     executor: *const c_void,
 ) -> OpendalOperatorResult {
-    match operator_construct_inner(scheme, option_keys, option_values, option_len, executor) {
+    match catch_panic(|| {
+        operator_construct_inner(scheme, option_keys, option_values, option_len, executor)
+    }) {
         Ok(op) => OpendalOperatorResult::ok(op),
         Err(error) => OpendalOperatorResult::from_error(error),
     }
@@ -170,7 +172,9 @@ pub unsafe extern "C" fn operator_construct_from_uri(
     option_len: usize,
     executor: *const c_void,
 ) -> OpendalOperatorResult {
-    match operator_construct_from_uri_inner(uri, option_keys, option_values, option_len, executor) {
+    match catch_panic(|| {
+        operator_construct_from_uri_inner(uri, option_keys, option_values, option_len, executor)
+    }) {
         Ok(op) => OpendalOperatorResult::ok(op),
         Err(error) => OpendalOperatorResult::from_error(error),
     }
@@ -205,9 +209,7 @@ pub unsafe extern "C" fn operator_free(op_handle: *mut OperatorHandle) {
         return;
     }
 
-    unsafe {
-        drop(Box::from_raw(op_handle));
-    }
+    catch_release_panic(|| drop(unsafe { Box::from_raw(op_handle) }));
 }
 
 /// Get operator info payload.
@@ -220,7 +222,7 @@ pub unsafe extern "C" fn operator_free(op_handle: *mut OperatorHandle) {
 pub unsafe extern "C" fn operator_info_get(
     op_handle: *const OperatorHandle,
 ) -> OpendalOperatorInfoResult {
-    match operator_info_get_inner(op_handle) {
+    match catch_panic(|| operator_info_get_inner(op_handle)) {
         Ok(value) => OpendalOperatorInfoResult::ok(value),
         Err(error) => OpendalOperatorInfoResult::from_error(error),
     }
@@ -266,14 +268,16 @@ pub extern "C" fn operator_layer_retry(
     max_delay_nanos: u64,
     max_times: usize,
 ) -> OpendalOperatorResult {
-    match operator_layer_retry_inner(
-        op_handle,
-        jitter,
-        factor,
-        min_delay_nanos,
-        max_delay_nanos,
-        max_times,
-    ) {
+    match catch_panic(|| {
+        operator_layer_retry_inner(
+            op_handle,
+            jitter,
+            factor,
+            min_delay_nanos,
+            max_delay_nanos,
+            max_times,
+        )
+    }) {
         Ok(value) => OpendalOperatorResult::ok(value),
         Err(error) => OpendalOperatorResult::from_error(error),
     }
@@ -323,7 +327,7 @@ pub extern "C" fn operator_layer_concurrent_limit(
     has_http_permits: bool,
 ) -> OpendalOperatorResult {
     let http_permits = has_http_permits.then_some(http_permits);
-    match operator_layer_concurrent_limit_inner(op_handle, permits, http_permits) {
+    match catch_panic(|| operator_layer_concurrent_limit_inner(op_handle, permits, http_permits)) {
         Ok(value) => OpendalOperatorResult::ok(value),
         Err(error) => OpendalOperatorResult::from_error(error),
     }
@@ -360,7 +364,7 @@ pub extern "C" fn operator_layer_capability_override(
     op_handle: *const OperatorHandle,
     overrides: *const c_char,
 ) -> OpendalOperatorResult {
-    match operator_layer_capability_override_inner(op_handle, overrides) {
+    match catch_panic(|| operator_layer_capability_override_inner(op_handle, overrides)) {
         Ok(value) => OpendalOperatorResult::ok(value),
         Err(error) => OpendalOperatorResult::from_error(error),
     }
@@ -393,7 +397,7 @@ pub extern "C" fn operator_layer_timeout(
     timeout_nanos: u64,
     io_timeout_nanos: u64,
 ) -> OpendalOperatorResult {
-    match operator_layer_timeout_inner(op_handle, timeout_nanos, io_timeout_nanos) {
+    match catch_panic(|| operator_layer_timeout_inner(op_handle, timeout_nanos, io_timeout_nanos)) {
         Ok(value) => OpendalOperatorResult::ok(value),
         Err(error) => OpendalOperatorResult::from_error(error),
     }
@@ -434,7 +438,7 @@ pub extern "C" fn operator_layer_throttle(
     bandwidth: u32,
     burst: u32,
 ) -> OpendalOperatorResult {
-    match operator_layer_throttle_inner(op_handle, bandwidth, burst) {
+    match catch_panic(|| operator_layer_throttle_inner(op_handle, bandwidth, burst)) {
         Ok(value) => OpendalOperatorResult::ok(value),
         Err(error) => OpendalOperatorResult::from_error(error),
     }
@@ -465,7 +469,7 @@ fn operator_layer_throttle_inner(
 pub extern "C" fn operator_layer_mime_guess(
     op_handle: *const OperatorHandle,
 ) -> OpendalOperatorResult {
-    match operator_layer_mime_guess_inner(op_handle) {
+    match catch_panic(|| operator_layer_mime_guess_inner(op_handle)) {
         Ok(value) => OpendalOperatorResult::ok(value),
         Err(error) => OpendalOperatorResult::from_error(error),
     }
@@ -490,7 +494,7 @@ fn operator_layer_mime_guess_inner(
 /// - `op_handle` must be a valid operator pointer from `operator_construct`.
 #[unsafe(no_mangle)]
 pub extern "C" fn operator_duplicate(op_handle: *const OperatorHandle) -> OpendalOperatorResult {
-    match operator_duplicate_inner(op_handle) {
+    match catch_panic(|| operator_duplicate_inner(op_handle)) {
         Ok(value) => OpendalOperatorResult::ok(value),
         Err(error) => OpendalOperatorResult::from_error(error),
     }
@@ -514,7 +518,7 @@ pub extern "C" fn operator_delete_with_options(
     path: *const c_char,
     options: *const OpendalDeleteOptions,
 ) -> OpendalResult {
-    match operator_delete_with_options_inner(op_handle, path, options) {
+    match catch_panic(|| operator_delete_with_options_inner(op_handle, path, options)) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -554,7 +558,9 @@ pub extern "C" fn operator_delete_with_options_async(
     callback: Option<VoidCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_delete_with_options_async_inner(op_handle, path, options, callback, context) {
+    match catch_panic(|| {
+        operator_delete_with_options_async_inner(op_handle, path, options, callback, context)
+    }) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -576,10 +582,12 @@ fn operator_delete_with_options_async_inner(
 
     let op = handle.operator();
     executor.spawn(async move {
-        let result = op
-            .delete_options(&path, options)
-            .await
-            .map_err(OpenDALError::from_opendal_error);
+        let result = catch_panic_async(async {
+            op.delete_options(&path, options)
+                .await
+                .map_err(OpenDALError::from_opendal_error)
+        })
+        .await;
 
         callback(
             context,
@@ -603,7 +611,7 @@ pub extern "C" fn operator_create_dir(
     op_handle: *const OperatorHandle,
     path: *const c_char,
 ) -> OpendalResult {
-    match operator_create_dir_inner(op_handle, path) {
+    match catch_panic(|| operator_create_dir_inner(op_handle, path)) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -637,7 +645,7 @@ pub extern "C" fn operator_create_dir_async(
     callback: Option<VoidCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_create_dir_async_inner(op_handle, path, callback, context) {
+    match catch_panic(|| operator_create_dir_async_inner(op_handle, path, callback, context)) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -656,10 +664,12 @@ fn operator_create_dir_async_inner(
 
     let op = handle.operator();
     executor.spawn(async move {
-        let result = op
-            .create_dir(&path)
-            .await
-            .map_err(OpenDALError::from_opendal_error);
+        let result = catch_panic_async(async {
+            op.create_dir(&path)
+                .await
+                .map_err(OpenDALError::from_opendal_error)
+        })
+        .await;
 
         callback(
             context,
@@ -690,7 +700,9 @@ pub extern "C" fn operator_copy_with_options(
     target_path: *const c_char,
     options: *const OpendalCopyOptions,
 ) -> OpendalMetadataResult {
-    match operator_copy_with_options_inner(op_handle, source_path, target_path, options) {
+    match catch_panic(|| {
+        operator_copy_with_options_inner(op_handle, source_path, target_path, options)
+    }) {
         Ok(value) => OpendalMetadataResult::ok(value as *mut c_void),
         Err(error) => OpendalMetadataResult::from_error(error),
     }
@@ -734,14 +746,16 @@ pub extern "C" fn operator_copy_with_options_async(
     callback: Option<MetadataCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_copy_with_options_async_inner(
-        op_handle,
-        source_path,
-        target_path,
-        options,
-        callback,
-        context,
-    ) {
+    match catch_panic(|| {
+        operator_copy_with_options_async_inner(
+            op_handle,
+            source_path,
+            target_path,
+            options,
+            callback,
+            context,
+        )
+    }) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -764,11 +778,13 @@ fn operator_copy_with_options_async_inner(
 
     let op = handle.operator();
     executor.spawn(async move {
-        let result = op
-            .copy_options(&source_path, &target_path, options)
-            .await
-            .map(into_metadata_ptr)
-            .map_err(OpenDALError::from_opendal_error);
+        let result = catch_panic_async(async {
+            op.copy_options(&source_path, &target_path, options)
+                .await
+                .map(into_metadata_ptr)
+                .map_err(OpenDALError::from_opendal_error)
+        })
+        .await;
 
         callback(
             context,
@@ -796,7 +812,9 @@ pub extern "C" fn operator_rename_with_options(
     target_path: *const c_char,
     options: *const OpendalRenameOptions,
 ) -> OpendalResult {
-    match operator_rename_with_options_inner(op_handle, source_path, target_path, options) {
+    match catch_panic(|| {
+        operator_rename_with_options_inner(op_handle, source_path, target_path, options)
+    }) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -838,14 +856,16 @@ pub extern "C" fn operator_rename_with_options_async(
     callback: Option<VoidCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_rename_with_options_async_inner(
-        op_handle,
-        source_path,
-        target_path,
-        options,
-        callback,
-        context,
-    ) {
+    match catch_panic(|| {
+        operator_rename_with_options_async_inner(
+            op_handle,
+            source_path,
+            target_path,
+            options,
+            callback,
+            context,
+        )
+    }) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -868,10 +888,12 @@ fn operator_rename_with_options_async_inner(
 
     let op = handle.operator();
     executor.spawn(async move {
-        let result = op
-            .rename_options(&source_path, &target_path, options)
-            .await
-            .map_err(OpenDALError::from_opendal_error);
+        let result = catch_panic_async(async {
+            op.rename_options(&source_path, &target_path, options)
+                .await
+                .map_err(OpenDALError::from_opendal_error)
+        })
+        .await;
 
         callback(
             context,
@@ -898,7 +920,7 @@ pub extern "C" fn operator_restore_with_options(
     path: *const c_char,
     options: *const OpendalRestoreOptions,
 ) -> OpendalResult {
-    match operator_restore_with_options_inner(op_handle, path, options) {
+    match catch_panic(|| operator_restore_with_options_inner(op_handle, path, options)) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -937,7 +959,9 @@ pub extern "C" fn operator_restore_with_options_async(
     callback: Option<VoidCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_restore_with_options_async_inner(op_handle, path, options, callback, context) {
+    match catch_panic(|| {
+        operator_restore_with_options_async_inner(op_handle, path, options, callback, context)
+    }) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -958,10 +982,12 @@ fn operator_restore_with_options_async_inner(
 
     let op = handle.operator();
     executor.spawn(async move {
-        let result = op
-            .restore_options(&path, options)
-            .await
-            .map_err(OpenDALError::from_opendal_error);
+        let result = catch_panic_async(async {
+            op.restore_options(&path, options)
+                .await
+                .map_err(OpenDALError::from_opendal_error)
+        })
+        .await;
 
         callback(
             context,
@@ -995,8 +1021,9 @@ pub extern "C" fn operator_compose_with_options(
     target_path: *const c_char,
     options: *const OpendalComposeOptions,
 ) -> OpendalMetadataResult {
-    match operator_compose_with_options_inner(op_handle, sources, sources_len, target_path, options)
-    {
+    match catch_panic(|| {
+        operator_compose_with_options_inner(op_handle, sources, sources_len, target_path, options)
+    }) {
         Ok(value) => OpendalMetadataResult::ok(value as *mut c_void),
         Err(error) => OpendalMetadataResult::from_error(error),
     }
@@ -1044,15 +1071,17 @@ pub extern "C" fn operator_compose_with_options_async(
     callback: Option<MetadataCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_compose_with_options_async_inner(
-        op_handle,
-        sources,
-        sources_len,
-        target_path,
-        options,
-        callback,
-        context,
-    ) {
+    match catch_panic(|| {
+        operator_compose_with_options_async_inner(
+            op_handle,
+            sources,
+            sources_len,
+            target_path,
+            options,
+            callback,
+            context,
+        )
+    }) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -1076,11 +1105,13 @@ fn operator_compose_with_options_async_inner(
 
     let op = handle.operator();
     executor.spawn(async move {
-        let result = op
-            .compose_options(sources, &target_path, options)
-            .await
-            .map(into_metadata_ptr)
-            .map_err(OpenDALError::from_opendal_error);
+        let result = catch_panic_async(async {
+            op.compose_options(sources, &target_path, options)
+                .await
+                .map(into_metadata_ptr)
+                .map_err(OpenDALError::from_opendal_error)
+        })
+        .await;
 
         callback(
             context,
@@ -1110,7 +1141,9 @@ pub extern "C" fn operator_presign_read_async(
     callback: Option<PresignCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_presign_read_async_inner(op_handle, path, expire_nanos, callback, context) {
+    match catch_panic(|| {
+        operator_presign_read_async_inner(op_handle, path, expire_nanos, callback, context)
+    }) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -1131,11 +1164,13 @@ fn operator_presign_read_async_inner(
 
     let op = handle.operator();
     executor.spawn(async move {
-        let result = op
-            .presign_read(&path, expire)
-            .await
-            .map_err(OpenDALError::from_opendal_error)
-            .and_then(into_presigned_request_ptr);
+        let result = catch_panic_async(async {
+            op.presign_read(&path, expire)
+                .await
+                .map_err(OpenDALError::from_opendal_error)
+                .and_then(into_presigned_request_ptr)
+        })
+        .await;
 
         callback(
             context,
@@ -1165,7 +1200,9 @@ pub extern "C" fn operator_presign_write_async(
     callback: Option<PresignCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_presign_write_async_inner(op_handle, path, expire_nanos, callback, context) {
+    match catch_panic(|| {
+        operator_presign_write_async_inner(op_handle, path, expire_nanos, callback, context)
+    }) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -1186,11 +1223,13 @@ fn operator_presign_write_async_inner(
 
     let op = handle.operator();
     executor.spawn(async move {
-        let result = op
-            .presign_write(&path, expire)
-            .await
-            .map_err(OpenDALError::from_opendal_error)
-            .and_then(into_presigned_request_ptr);
+        let result = catch_panic_async(async {
+            op.presign_write(&path, expire)
+                .await
+                .map_err(OpenDALError::from_opendal_error)
+                .and_then(into_presigned_request_ptr)
+        })
+        .await;
 
         callback(
             context,
@@ -1220,7 +1259,9 @@ pub extern "C" fn operator_presign_stat_async(
     callback: Option<PresignCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_presign_stat_async_inner(op_handle, path, expire_nanos, callback, context) {
+    match catch_panic(|| {
+        operator_presign_stat_async_inner(op_handle, path, expire_nanos, callback, context)
+    }) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -1241,11 +1282,13 @@ fn operator_presign_stat_async_inner(
 
     let op = handle.operator();
     executor.spawn(async move {
-        let result = op
-            .presign_stat(&path, expire)
-            .await
-            .map_err(OpenDALError::from_opendal_error)
-            .and_then(into_presigned_request_ptr);
+        let result = catch_panic_async(async {
+            op.presign_stat(&path, expire)
+                .await
+                .map_err(OpenDALError::from_opendal_error)
+                .and_then(into_presigned_request_ptr)
+        })
+        .await;
 
         callback(
             context,
@@ -1275,7 +1318,9 @@ pub extern "C" fn operator_presign_delete_async(
     callback: Option<PresignCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_presign_delete_async_inner(op_handle, path, expire_nanos, callback, context) {
+    match catch_panic(|| {
+        operator_presign_delete_async_inner(op_handle, path, expire_nanos, callback, context)
+    }) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -1296,11 +1341,13 @@ fn operator_presign_delete_async_inner(
 
     let op = handle.operator();
     executor.spawn(async move {
-        let result = op
-            .presign_delete(&path, expire)
-            .await
-            .map_err(OpenDALError::from_opendal_error)
-            .and_then(into_presigned_request_ptr);
+        let result = catch_panic_async(async {
+            op.presign_delete(&path, expire)
+                .await
+                .map_err(OpenDALError::from_opendal_error)
+                .and_then(into_presigned_request_ptr)
+        })
+        .await;
 
         callback(
             context,
@@ -1327,7 +1374,7 @@ pub extern "C" fn operator_input_stream_create(
     path: *const c_char,
     options: *const OpendalReadOptions,
 ) -> OpendalOperatorResult {
-    match operator_input_stream_create_inner(op_handle, path, options) {
+    match catch_panic(|| operator_input_stream_create_inner(op_handle, path, options)) {
         Ok(value) => OpendalOperatorResult::ok(value),
         Err(error) => OpendalOperatorResult::from_error(error),
     }
@@ -1342,7 +1389,7 @@ pub extern "C" fn operator_input_stream_create(
 struct InputStream {
     // Declare `inner` before `executor` so the stream drops before the last
     // `Arc<Executor>` shuts down its Tokio runtime.
-    inner: Arc<Mutex<opendal::FuturesBytesStream>>,
+    inner: Arc<PoisonMutex<opendal::FuturesBytesStream>>,
     executor: Arc<Executor>,
 }
 
@@ -1420,7 +1467,7 @@ fn operator_input_stream_create_inner(
         .map_err(OpenDALError::from_opendal_error)?;
 
     Ok(Box::into_raw(Box::new(InputStream {
-        inner: Arc::new(Mutex::new(stream)),
+        inner: Arc::new(PoisonMutex::new(stream)),
         executor,
     })) as *mut c_void)
 }
@@ -1433,7 +1480,7 @@ fn operator_input_stream_create_inner(
 /// - `stream` must be a valid pointer returned by `operator_input_stream_create`.
 #[unsafe(no_mangle)]
 pub extern "C" fn operator_input_stream_read_next(stream: *mut c_void) -> OpendalReadResult {
-    match operator_input_stream_read_next_inner(stream) {
+    match catch_panic(|| operator_input_stream_read_next_inner(stream)) {
         Ok(buffer) => OpendalReadResult::ok(buffer),
         Err(error) => OpendalReadResult::from_error(error),
     }
@@ -1444,11 +1491,10 @@ fn operator_input_stream_read_next_inner(
 ) -> Result<OpendalReadBuffer, OpenDALError> {
     let stream = require_input_stream(stream)?;
     let inner = stream.inner.clone();
-    let value = stream
-        .executor
-        .block_on(async move { inner.lock().await.next().await });
-
-    next_chunk_to_buffer(value)
+    stream.executor.block_on(async move {
+        let mut stream = inner.lock().await?;
+        next_chunk_to_buffer(stream.next().await)
+    })
 }
 
 /// Read next bytes chunk from input stream asynchronously.
@@ -1467,7 +1513,7 @@ pub unsafe extern "C" fn operator_input_stream_read_next_async(
     callback: Option<ReadCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_input_stream_read_next_async_inner(stream, callback, context) {
+    match catch_panic(|| operator_input_stream_read_next_async_inner(stream, callback, context)) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -1483,11 +1529,15 @@ fn operator_input_stream_read_next_async_inner(
 
     let inner = stream.inner.clone();
     stream.executor.spawn(async move {
-        let value = inner.lock().await.next().await;
+        let result = catch_panic_async(async {
+            let mut stream = inner.lock().await?;
+            next_chunk_to_buffer(stream.next().await)
+        })
+        .await;
 
         callback(
             context,
-            match next_chunk_to_buffer(value) {
+            match result {
                 Ok(buffer) => OpendalReadResult::ok(buffer),
                 Err(error) => OpendalReadResult::from_error(error),
             },
@@ -1507,9 +1557,7 @@ pub unsafe extern "C" fn operator_input_stream_free(stream: *mut c_void) {
         return;
     }
 
-    unsafe {
-        drop(Box::from_raw(stream as *mut InputStream));
-    }
+    catch_release_panic(|| drop(unsafe { Box::from_raw(stream as *mut InputStream) }));
 }
 
 /// A lazily advancing listing behind an opaque handle.
@@ -1520,7 +1568,7 @@ pub unsafe extern "C" fn operator_input_stream_free(stream: *mut c_void) {
 struct EntryLister {
     // Declare `inner` before `executor` so the listing drops before the last
     // `Arc<Executor>` shuts down its Tokio runtime.
-    inner: Arc<Mutex<ListerState>>,
+    inner: Arc<PoisonMutex<ListerState>>,
     executor: Arc<Executor>,
 }
 
@@ -1595,7 +1643,7 @@ pub extern "C" fn operator_lister_create(
     path: *const c_char,
     options: *const OpendalListOptions,
 ) -> OpendalOperatorResult {
-    match operator_lister_create_inner(op_handle, path, options) {
+    match catch_panic(|| operator_lister_create_inner(op_handle, path, options)) {
         Ok(value) => OpendalOperatorResult::ok(value),
         Err(error) => OpendalOperatorResult::from_error(error),
     }
@@ -1611,7 +1659,7 @@ fn operator_lister_create_inner(
     let options = read_options(options)?;
 
     Ok(Box::into_raw(Box::new(EntryLister {
-        inner: Arc::new(Mutex::new(ListerState::Pending {
+        inner: Arc::new(PoisonMutex::new(ListerState::Pending {
             op: handle.operator(),
             path,
             options,
@@ -1629,7 +1677,7 @@ fn operator_lister_create_inner(
 /// - `lister` must be a valid handle from `operator_lister_create`.
 #[unsafe(no_mangle)]
 pub extern "C" fn operator_lister_next(lister: *mut c_void, max: usize) -> OpendalEntryListResult {
-    match operator_lister_next_inner(lister, max) {
+    match catch_panic(|| operator_lister_next_inner(lister, max)) {
         Ok(value) => OpendalEntryListResult::ok(value),
         Err(error) => OpendalEntryListResult::from_error(error),
     }
@@ -1643,11 +1691,14 @@ fn operator_lister_next_inner(
     validate_positive_integer(max, "lister batch size")?;
 
     let inner = lister.inner.clone();
-    lister
-        .executor
-        .block_on(async move { inner.lock().await.next_batch(max).await })
-        .map(into_entry_list_ptr)
-        .map_err(OpenDALError::from_opendal_error)
+    lister.executor.block_on(async move {
+        let mut lister = inner.lock().await?;
+        lister
+            .next_batch(max)
+            .await
+            .map(into_entry_list_ptr)
+            .map_err(OpenDALError::from_opendal_error)
+    })
 }
 
 /// List up to `max` next entries asynchronously.
@@ -1665,7 +1716,7 @@ pub extern "C" fn operator_lister_next_async(
     callback: Option<ListCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_lister_next_async_inner(lister, max, callback, context) {
+    match catch_panic(|| operator_lister_next_async_inner(lister, max, callback, context)) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -1683,13 +1734,15 @@ fn operator_lister_next_async_inner(
 
     let inner = lister.inner.clone();
     lister.executor.spawn(async move {
-        let result = inner
-            .lock()
-            .await
-            .next_batch(max)
-            .await
-            .map(into_entry_list_ptr)
-            .map_err(OpenDALError::from_opendal_error);
+        let result = catch_panic_async(async {
+            let mut lister = inner.lock().await?;
+            lister
+                .next_batch(max)
+                .await
+                .map(into_entry_list_ptr)
+                .map_err(OpenDALError::from_opendal_error)
+        })
+        .await;
 
         callback(
             context,
@@ -1716,9 +1769,7 @@ pub unsafe extern "C" fn operator_lister_free(lister: *mut c_void) {
         return;
     }
 
-    unsafe {
-        drop(Box::from_raw(lister as *mut EntryLister));
-    }
+    catch_release_panic(|| drop(unsafe { Box::from_raw(lister as *mut EntryLister) }));
 }
 
 /// Delete `targets` synchronously, batching where the service supports it.
@@ -1733,7 +1784,7 @@ pub extern "C" fn operator_delete_many(
     targets: *const OpendalPathOptions<OpendalDeleteOptions>,
     targets_len: usize,
 ) -> OpendalResult {
-    match operator_delete_many_inner(op_handle, targets, targets_len) {
+    match catch_panic(|| operator_delete_many_inner(op_handle, targets, targets_len)) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -1770,7 +1821,9 @@ pub extern "C" fn operator_delete_many_async(
     callback: Option<VoidCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_delete_many_async_inner(op_handle, targets, targets_len, callback, context) {
+    match catch_panic(|| {
+        operator_delete_many_async_inner(op_handle, targets, targets_len, callback, context)
+    }) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -1790,10 +1843,12 @@ fn operator_delete_many_async_inner(
 
     let op = handle.operator();
     executor.spawn(async move {
-        let result = op
-            .delete_iter(targets)
-            .await
-            .map_err(OpenDALError::from_opendal_error);
+        let result = catch_panic_async(async {
+            op.delete_iter(targets)
+                .await
+                .map_err(OpenDALError::from_opendal_error)
+        })
+        .await;
 
         callback(
             context,
@@ -1820,7 +1875,7 @@ pub extern "C" fn operator_output_stream_create(
     path: *const c_char,
     options: *const OpendalWriteOptions,
 ) -> OpendalOperatorResult {
-    match operator_output_stream_create_inner(op_handle, path, options) {
+    match catch_panic(|| operator_output_stream_create_inner(op_handle, path, options)) {
         Ok(value) => OpendalOperatorResult::ok(value),
         Err(error) => OpendalOperatorResult::from_error(error),
     }
@@ -1835,7 +1890,7 @@ pub extern "C" fn operator_output_stream_create(
 struct OutputStream {
     // Declare `inner` before `executor` so the writer drops before the last
     // `Arc<Executor>` shuts down its Tokio runtime.
-    inner: Arc<Mutex<opendal::Writer>>,
+    inner: Arc<PoisonMutex<opendal::Writer>>,
     executor: Arc<Executor>,
 }
 
@@ -1865,7 +1920,7 @@ fn operator_output_stream_create_inner(
         .map_err(OpenDALError::from_opendal_error)?;
 
     Ok(Box::into_raw(Box::new(OutputStream {
-        inner: Arc::new(Mutex::new(writer)),
+        inner: Arc::new(PoisonMutex::new(writer)),
         executor,
     })) as *mut c_void)
 }
@@ -1881,7 +1936,7 @@ pub extern "C" fn operator_output_stream_write(
     data: *const u8,
     len: usize,
 ) -> OpendalResult {
-    match operator_output_stream_write_inner(stream, data, len) {
+    match catch_panic(|| operator_output_stream_write_inner(stream, data, len)) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -1902,11 +1957,14 @@ fn operator_output_stream_write_inner(
     };
 
     let inner = stream.inner.clone();
-    stream
-        .executor
-        .block_on(async move { inner.lock().await.write(payload).await })
-        .map(|_| ())
-        .map_err(OpenDALError::from_opendal_error)
+    stream.executor.block_on(async move {
+        let mut writer = inner.lock().await?;
+        writer
+            .write(payload)
+            .await
+            .map(|_| ())
+            .map_err(OpenDALError::from_opendal_error)
+    })
 }
 
 /// Write bytes to output stream asynchronously.
@@ -1928,7 +1986,9 @@ pub unsafe extern "C" fn operator_output_stream_write_async(
     callback: Option<VoidCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_output_stream_write_async_inner(stream, data, len, callback, context) {
+    match catch_panic(|| {
+        operator_output_stream_write_async_inner(stream, data, len, callback, context)
+    }) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -1953,13 +2013,15 @@ fn operator_output_stream_write_async_inner(
 
     let inner = stream.inner.clone();
     stream.executor.spawn(async move {
-        let result = inner
-            .lock()
-            .await
-            .write(payload)
-            .await
-            .map(|_| ())
-            .map_err(OpenDALError::from_opendal_error);
+        let result = catch_panic_async(async {
+            let mut writer = inner.lock().await?;
+            writer
+                .write(payload)
+                .await
+                .map(|_| ())
+                .map_err(OpenDALError::from_opendal_error)
+        })
+        .await;
 
         callback(
             context,
@@ -1982,7 +2044,7 @@ fn operator_output_stream_write_async_inner(
 /// - `stream` must be a valid pointer returned by `operator_output_stream_create`.
 #[unsafe(no_mangle)]
 pub extern "C" fn operator_output_stream_flush(stream: *mut c_void) -> OpendalResult {
-    match operator_output_stream_flush_inner(stream) {
+    match catch_panic(|| operator_output_stream_flush_inner(stream)) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -1999,7 +2061,7 @@ fn operator_output_stream_flush_inner(stream: *mut c_void) -> Result<(), OpenDAL
 /// - `stream` must be a valid pointer returned by `operator_output_stream_create`.
 #[unsafe(no_mangle)]
 pub extern "C" fn operator_output_stream_close(stream: *mut c_void) -> OpendalResult {
-    match operator_output_stream_close_inner(stream) {
+    match catch_panic(|| operator_output_stream_close_inner(stream)) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -2008,11 +2070,14 @@ pub extern "C" fn operator_output_stream_close(stream: *mut c_void) -> OpendalRe
 fn operator_output_stream_close_inner(stream: *mut c_void) -> Result<(), OpenDALError> {
     let stream = require_output_stream(stream)?;
     let inner = stream.inner.clone();
-    stream
-        .executor
-        .block_on(async move { inner.lock().await.close().await })
-        .map(|_| ())
-        .map_err(OpenDALError::from_opendal_error)
+    stream.executor.block_on(async move {
+        let mut writer = inner.lock().await?;
+        writer
+            .close()
+            .await
+            .map(|_| ())
+            .map_err(OpenDALError::from_opendal_error)
+    })
 }
 
 /// Close output stream asynchronously.
@@ -2029,7 +2094,7 @@ pub unsafe extern "C" fn operator_output_stream_close_async(
     callback: Option<VoidCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_output_stream_close_async_inner(stream, callback, context) {
+    match catch_panic(|| operator_output_stream_close_async_inner(stream, callback, context)) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -2045,13 +2110,15 @@ fn operator_output_stream_close_async_inner(
 
     let inner = stream.inner.clone();
     stream.executor.spawn(async move {
-        let result = inner
-            .lock()
-            .await
-            .close()
-            .await
-            .map(|_| ())
-            .map_err(OpenDALError::from_opendal_error);
+        let result = catch_panic_async(async {
+            let mut writer = inner.lock().await?;
+            writer
+                .close()
+                .await
+                .map(|_| ())
+                .map_err(OpenDALError::from_opendal_error)
+        })
+        .await;
 
         callback(
             context,
@@ -2070,7 +2137,7 @@ fn operator_output_stream_close_async_inner(
 /// - `stream` must be a valid pointer returned by `operator_output_stream_create`.
 #[unsafe(no_mangle)]
 pub extern "C" fn operator_output_stream_abort(stream: *mut c_void) -> OpendalResult {
-    match operator_output_stream_abort_inner(stream) {
+    match catch_panic(|| operator_output_stream_abort_inner(stream)) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -2079,10 +2146,13 @@ pub extern "C" fn operator_output_stream_abort(stream: *mut c_void) -> OpendalRe
 fn operator_output_stream_abort_inner(stream: *mut c_void) -> Result<(), OpenDALError> {
     let stream = require_output_stream(stream)?;
     let inner = stream.inner.clone();
-    stream
-        .executor
-        .block_on(async move { inner.lock().await.abort().await })
-        .map_err(OpenDALError::from_opendal_error)
+    stream.executor.block_on(async move {
+        let mut writer = inner.lock().await?;
+        writer
+            .abort()
+            .await
+            .map_err(OpenDALError::from_opendal_error)
+    })
 }
 
 /// Abort the unfinished output stream write asynchronously.
@@ -2098,7 +2168,7 @@ pub unsafe extern "C" fn operator_output_stream_abort_async(
     callback: Option<VoidCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_output_stream_abort_async_inner(stream, callback, context) {
+    match catch_panic(|| operator_output_stream_abort_async_inner(stream, callback, context)) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -2114,12 +2184,14 @@ fn operator_output_stream_abort_async_inner(
 
     let inner = stream.inner.clone();
     stream.executor.spawn(async move {
-        let result = inner
-            .lock()
-            .await
-            .abort()
-            .await
-            .map_err(OpenDALError::from_opendal_error);
+        let result = catch_panic_async(async {
+            let mut writer = inner.lock().await?;
+            writer
+                .abort()
+                .await
+                .map_err(OpenDALError::from_opendal_error)
+        })
+        .await;
 
         callback(
             context,
@@ -2143,9 +2215,7 @@ pub unsafe extern "C" fn operator_output_stream_free(stream: *mut c_void) {
         return;
     }
 
-    unsafe {
-        drop(Box::from_raw(stream as *mut OutputStream));
-    }
+    catch_release_panic(|| drop(unsafe { Box::from_raw(stream as *mut OutputStream) }));
 }
 
 /// Write the committed bytes of a write buffer to `path` synchronously.
@@ -2173,8 +2243,9 @@ pub unsafe extern "C" fn operator_write_with_options(
     committed_in_current: usize,
     options: *const OpendalWriteOptions,
 ) -> OpendalMetadataResult {
-    match operator_write_with_options_inner(op_handle, path, buffer, committed_in_current, options)
-    {
+    match catch_panic(|| {
+        operator_write_with_options_inner(op_handle, path, buffer, committed_in_current, options)
+    }) {
         Ok(value) => OpendalMetadataResult::ok(value as *mut c_void),
         Err(error) => OpendalMetadataResult::from_error(error),
     }
@@ -2232,15 +2303,17 @@ pub unsafe extern "C" fn operator_write_with_options_async(
     callback: Option<MetadataCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_write_with_options_async_inner(
-        op_handle,
-        path,
-        buffer,
-        committed_in_current,
-        options,
-        callback,
-        context,
-    ) {
+    match catch_panic(|| {
+        operator_write_with_options_async_inner(
+            op_handle,
+            path,
+            buffer,
+            committed_in_current,
+            options,
+            callback,
+            context,
+        )
+    }) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -2277,11 +2350,13 @@ fn operator_write_with_options_async_inner(
 
     let op = handle.operator();
     executor.spawn(async move {
-        let result = op
-            .write_options(&path, payload, options)
-            .await
-            .map(into_metadata_ptr)
-            .map_err(OpenDALError::from_opendal_error);
+        let result = catch_panic_async(async {
+            op.write_options(&path, payload, options)
+                .await
+                .map(into_metadata_ptr)
+                .map_err(OpenDALError::from_opendal_error)
+        })
+        .await;
 
         callback(
             context,
@@ -2313,7 +2388,9 @@ pub unsafe extern "C" fn operator_write_bytes_with_options(
     len: usize,
     options: *const OpendalWriteOptions,
 ) -> OpendalMetadataResult {
-    match operator_write_bytes_with_options_inner(op_handle, path, data, len, options) {
+    match catch_panic(|| {
+        operator_write_bytes_with_options_inner(op_handle, path, data, len, options)
+    }) {
         Ok(value) => OpendalMetadataResult::ok(value as *mut c_void),
         Err(error) => OpendalMetadataResult::from_error(error),
     }
@@ -2370,9 +2447,11 @@ pub unsafe extern "C" fn operator_write_bytes_with_options_async(
     callback: Option<MetadataCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_write_bytes_with_options_async_inner(
-        op_handle, path, data, len, options, callback, context,
-    ) {
+    match catch_panic(|| {
+        operator_write_bytes_with_options_async_inner(
+            op_handle, path, data, len, options, callback, context,
+        )
+    }) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -2408,11 +2487,13 @@ fn operator_write_bytes_with_options_async_inner(
 
     let op = handle.operator();
     executor.spawn(async move {
-        let result = op
-            .write_options(&path, payload, options)
-            .await
-            .map(into_metadata_ptr)
-            .map_err(OpenDALError::from_opendal_error);
+        let result = catch_panic_async(async {
+            op.write_options(&path, payload, options)
+                .await
+                .map(into_metadata_ptr)
+                .map_err(OpenDALError::from_opendal_error)
+        })
+        .await;
 
         callback(
             context,
@@ -2441,7 +2522,7 @@ pub unsafe extern "C" fn operator_read_with_options(
     path: *const c_char,
     options: *const OpendalReadOptions,
 ) -> OpendalReadResult {
-    match operator_read_with_options_inner(op_handle, path, options) {
+    match catch_panic(|| operator_read_with_options_inner(op_handle, path, options)) {
         Ok(value) => OpendalReadResult::ok(value),
         Err(error) => OpendalReadResult::from_error(error),
     }
@@ -2483,7 +2564,9 @@ pub extern "C" fn operator_read_with_options_async(
     callback: Option<ReadCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_read_with_options_async_inner(op_handle, path, options, callback, context) {
+    match catch_panic(|| {
+        operator_read_with_options_async_inner(op_handle, path, options, callback, context)
+    }) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -2504,11 +2587,13 @@ fn operator_read_with_options_async_inner(
 
     let op = handle.operator();
     executor.spawn(async move {
-        let result = op
-            .read_options(&path, options)
-            .await
-            .map(OpendalReadBuffer::from_buffer)
-            .map_err(OpenDALError::from_opendal_error);
+        let result = catch_panic_async(async {
+            op.read_options(&path, options)
+                .await
+                .map(OpendalReadBuffer::from_buffer)
+                .map_err(OpenDALError::from_opendal_error)
+        })
+        .await;
 
         callback(
             context,
@@ -2537,7 +2622,7 @@ pub extern "C" fn operator_stat_with_options(
     path: *const c_char,
     options: *const OpendalStatOptions,
 ) -> OpendalMetadataResult {
-    match operator_stat_with_options_inner(op_handle, path, options) {
+    match catch_panic(|| operator_stat_with_options_inner(op_handle, path, options)) {
         Ok(value) => OpendalMetadataResult::ok(value as *mut c_void),
         Err(error) => OpendalMetadataResult::from_error(error),
     }
@@ -2578,7 +2663,9 @@ pub extern "C" fn operator_stat_with_options_async(
     callback: Option<MetadataCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_stat_with_options_async_inner(op_handle, path, options, callback, context) {
+    match catch_panic(|| {
+        operator_stat_with_options_async_inner(op_handle, path, options, callback, context)
+    }) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -2599,11 +2686,13 @@ fn operator_stat_with_options_async_inner(
 
     let op = handle.operator();
     executor.spawn(async move {
-        let result = op
-            .stat_options(&path, options)
-            .await
-            .map(into_metadata_ptr)
-            .map_err(OpenDALError::from_opendal_error);
+        let result = catch_panic_async(async {
+            op.stat_options(&path, options)
+                .await
+                .map(into_metadata_ptr)
+                .map_err(OpenDALError::from_opendal_error)
+        })
+        .await;
 
         callback(
             context,
@@ -2627,7 +2716,7 @@ pub extern "C" fn operator_exists(
     op_handle: *const OperatorHandle,
     path: *const c_char,
 ) -> OpendalBoolResult {
-    match operator_exists_inner(op_handle, path) {
+    match catch_panic(|| operator_exists_inner(op_handle, path)) {
         Ok(value) => OpendalBoolResult::ok(value as u8),
         Err(error) => OpendalBoolResult::from_error(error),
     }
@@ -2661,7 +2750,7 @@ pub extern "C" fn operator_exists_async(
     callback: Option<BoolCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_exists_async_inner(op_handle, path, callback, context) {
+    match catch_panic(|| operator_exists_async_inner(op_handle, path, callback, context)) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -2680,10 +2769,12 @@ fn operator_exists_async_inner(
 
     let op = handle.operator();
     executor.spawn(async move {
-        let result = op
-            .exists(&path)
-            .await
-            .map_err(OpenDALError::from_opendal_error);
+        let result = catch_panic_async(async {
+            op.exists(&path)
+                .await
+                .map_err(OpenDALError::from_opendal_error)
+        })
+        .await;
 
         callback(
             context,
@@ -2703,7 +2794,7 @@ fn operator_exists_async_inner(
 /// - `op_handle` must be a valid operator pointer from `operator_construct`.
 #[unsafe(no_mangle)]
 pub extern "C" fn operator_check(op_handle: *const OperatorHandle) -> OpendalResult {
-    match operator_check_inner(op_handle) {
+    match catch_panic(|| operator_check_inner(op_handle)) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -2731,7 +2822,7 @@ pub extern "C" fn operator_check_async(
     callback: Option<VoidCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_check_async_inner(op_handle, callback, context) {
+    match catch_panic(|| operator_check_async_inner(op_handle, callback, context)) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -2748,7 +2839,9 @@ fn operator_check_async_inner(
 
     let op = handle.operator();
     executor.spawn(async move {
-        let result = op.check().await.map_err(OpenDALError::from_opendal_error);
+        let result =
+            catch_panic_async(async { op.check().await.map_err(OpenDALError::from_opendal_error) })
+                .await;
 
         callback(
             context,
@@ -2777,7 +2870,7 @@ pub extern "C" fn operator_list_with_options(
     path: *const c_char,
     options: *const OpendalListOptions,
 ) -> OpendalEntryListResult {
-    match operator_list_with_options_inner(op_handle, path, options) {
+    match catch_panic(|| operator_list_with_options_inner(op_handle, path, options)) {
         Ok(value) => OpendalEntryListResult::ok(value),
         Err(error) => OpendalEntryListResult::from_error(error),
     }
@@ -2819,7 +2912,9 @@ pub extern "C" fn operator_list_with_options_async(
     callback: Option<ListCallback>,
     context: i64,
 ) -> OpendalResult {
-    match operator_list_with_options_async_inner(op_handle, path, options, callback, context) {
+    match catch_panic(|| {
+        operator_list_with_options_async_inner(op_handle, path, options, callback, context)
+    }) {
         Ok(()) => OpendalResult::ok(),
         Err(error) => OpendalResult::from_error(error),
     }
@@ -2840,11 +2935,13 @@ fn operator_list_with_options_async_inner(
 
     let op = handle.operator();
     executor.spawn(async move {
-        let result = op
-            .list_options(&path, options)
-            .await
-            .map(into_entry_list_ptr)
-            .map_err(OpenDALError::from_opendal_error);
+        let result = catch_panic_async(async {
+            op.list_options(&path, options)
+                .await
+                .map(into_entry_list_ptr)
+                .map_err(OpenDALError::from_opendal_error)
+        })
+        .await;
 
         callback(
             context,
@@ -2869,6 +2966,7 @@ mod tests {
 
     use crate::buffer::read_buffer_copy_to;
     use crate::executor::{executor_create, executor_free};
+    use crate::panic_test::operator_layer_test_panic;
     use crate::result::{opendal_metadata_result_release, opendal_read_result_release};
 
     struct CallbackContext {
@@ -2970,7 +3068,7 @@ mod tests {
         // Hold the stream's async mutex so the spawned read task deterministically
         // suspends at `.await` while we free every handle on the calling thread.
         let inner = unsafe { (&*(stream_ptr as *const InputStream)).inner.clone() };
-        let guard = futures::executor::block_on(inner.lock());
+        let guard = futures::executor::block_on(inner.lock()).expect("lock input stream");
 
         let (tx, rx) = mpsc::channel();
         let ctx_id = register_callback(CallbackContext {
@@ -3349,5 +3447,67 @@ mod tests {
             "OutputStream must drop its inner writer before the last Arc<Executor>"
         );
         assert_eq!(executor_weak.strong_count(), 0);
+    }
+
+    fn assert_unexpected(mut error: OpenDALError, expected: &str) {
+        assert_eq!(error.has_error, 1);
+        assert_eq!(error.code, ErrorCode::Unexpected as i32);
+        let message = require_cstr(error.message, "message").expect("error message");
+        assert!(message.contains(expected), "{message}");
+        unsafe { release_c_string(&mut error.message) };
+    }
+
+    // The managed stream never closes after a failed write, so only this level
+    // can check that a later close does not commit what the writer has left.
+    #[test]
+    fn output_stream_close_fails_after_a_panicked_write() {
+        let op_ptr = create_memory_operator(ptr::null());
+        let panic_res = operator_layer_test_panic(op_ptr);
+        assert_eq!(panic_res.error.has_error, 0);
+        let panic_ptr = panic_res.ptr as *mut OperatorHandle;
+        let path = c"panic";
+
+        let stream = operator_output_stream_create(panic_ptr, path.as_ptr(), ptr::null());
+        assert_eq!(stream.error.has_error, 0);
+        let data = b"data";
+        assert_unexpected(
+            operator_output_stream_write(stream.ptr, data.as_ptr(), data.len()).error,
+            "panic during write",
+        );
+        assert_unexpected(operator_output_stream_close(stream.ptr).error, "unusable");
+        assert_unexpected(operator_output_stream_abort(stream.ptr).error, "unusable");
+
+        let exists = operator_exists(op_ptr, path.as_ptr());
+        assert_eq!((exists.error.has_error, exists.value), (0, 0));
+
+        unsafe {
+            operator_output_stream_free(stream.ptr);
+            operator_free(panic_ptr);
+            operator_free(op_ptr);
+        }
+    }
+
+    // The managed enumerator ends on the first error, so only this level can
+    // check that a later batch is not mistaken for the end of the listing.
+    #[test]
+    fn lister_fails_after_a_panicked_batch() {
+        let op_ptr = create_memory_operator(ptr::null());
+        let panic_res = operator_layer_test_panic(op_ptr);
+        assert_eq!(panic_res.error.has_error, 0);
+        let panic_ptr = panic_res.ptr as *mut OperatorHandle;
+
+        let lister = operator_lister_create(panic_ptr, c"panic/".as_ptr(), ptr::null());
+        assert_eq!(lister.error.has_error, 0);
+        assert_unexpected(
+            operator_lister_next(lister.ptr, 10).error,
+            "panic during list",
+        );
+        assert_unexpected(operator_lister_next(lister.ptr, 10).error, "unusable");
+
+        unsafe {
+            operator_lister_free(lister.ptr);
+            operator_free(panic_ptr);
+            operator_free(op_ptr);
+        }
     }
 }

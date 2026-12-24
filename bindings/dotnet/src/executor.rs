@@ -22,6 +22,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread::available_parallelism;
 
 use crate::error::OpenDALError;
+use crate::panic::{catch_panic, catch_release_panic};
 use crate::result::OpendalExecutorResult;
 use crate::utils::config_invalid_error;
 
@@ -89,10 +90,10 @@ impl Drop for Executor {
             return;
         };
 
-        // Dropping a Tokio runtime inside an async runtime context panics and
-        // aborts across `extern "C"`. Use non-blocking shutdown when the last
-        // reference drops on a runtime thread (for example when the final
-        // in-flight task finishes or a completion callback frees handles).
+        // Dropping a Tokio runtime inside an async runtime context panics. Use
+        // non-blocking shutdown when the last reference drops on a runtime
+        // thread (for example when the final in-flight task finishes or a
+        // completion callback frees handles).
         if tokio::runtime::Handle::try_current().is_ok() {
             runtime.shutdown_background();
         } else {
@@ -146,7 +147,7 @@ pub(crate) unsafe fn executor_or_default(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn executor_create(threads: usize) -> OpendalExecutorResult {
-    match Executor::new(threads) {
+    match catch_panic(|| Executor::new(threads)) {
         Ok(executor) => OpendalExecutorResult::ok(Arc::into_raw(Arc::new(executor)) as *mut c_void),
         Err(error) => OpendalExecutorResult::from_error(error),
     }
@@ -166,9 +167,7 @@ pub unsafe extern "C" fn executor_free(executor: *mut c_void) {
     // SAFETY: reclaims the reference handed out by `executor_create`.
     // Operators and in-flight spawned tasks hold their own clones, so work
     // keeps its runtime alive until completion.
-    unsafe {
-        drop(Arc::from_raw(executor as *const Executor));
-    }
+    catch_release_panic(|| drop(unsafe { Arc::from_raw(executor as *const Executor) }));
 }
 
 #[cfg(test)]

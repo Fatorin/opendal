@@ -1,5 +1,16 @@
 # Unreleased
 
+## Native panics
+
+A panic in native code now throws `OpenDALException` with
+`ErrorCode.Unexpected` and a message that starts with `native code panicked`.
+Release builds previously terminated the process. A stream that hits a panic
+rejects further reads and writes, and disposing it does not commit the write.
+
+If you catch this exception, dispose the operator and its streams and create new
+ones. Check the state of storage before retrying, since the failed operation may
+have already made changes.
+
 ## Full-file checksum metadata
 
 `Metadata.Checksum` returns an optional `(string Algorithm, byte[] Value)`

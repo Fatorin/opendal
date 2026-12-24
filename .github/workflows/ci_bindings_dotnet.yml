@@ -94,7 +94,8 @@ jobs:
 
       - name: Build native library
         working-directory: "bindings/dotnet"
-        run: cargo build
+        # The feature exports the panicking operator that NativePanicTest uses.
+        run: cargo build --features test-native-panics
 
       - name: Test
         working-directory: "bindings/dotnet"
