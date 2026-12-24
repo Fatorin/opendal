@@ -55,6 +55,17 @@ public sealed class OperatorOutputStream : Stream
     {
         Open,
         Completed,
+
+        // A native write failed. Disposal aborts the unfinished write.
+        WriteFailed,
+
+        // A native write was canceled and may still be running. Disposal aborts
+        // the unfinished write in the background.
+        WriteCanceled,
+
+        // A close or an explicit abort failed or was canceled. Disposal only
+        // releases the handle: the service may have committed the object, and an
+        // abort could then remove it.
         Abandoned,
         Aborting,
         Aborted,
@@ -334,7 +345,7 @@ public sealed class OperatorOutputStream : Stream
         catch
         {
             AsyncStateRegistry.Unregister(context);
-            writeState = WriteState.Abandoned;
+            writeState = WriteState.WriteFailed;
             buffered = 0;
             throw;
         }
@@ -344,12 +355,12 @@ public sealed class OperatorOutputStream : Stream
         {
             await state.Completion.Task.ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex)
         {
             // The submitted bytes already belong to the native writer, so the
             // stream cannot tell what landed. Poison it rather than risk
             // flushing the same bytes twice.
-            writeState = WriteState.Abandoned;
+            writeState = ex is OperationCanceledException ? WriteState.WriteCanceled : WriteState.WriteFailed;
             buffered = 0;
             throw;
         }
@@ -395,7 +406,7 @@ public sealed class OperatorOutputStream : Stream
         }
         catch
         {
-            writeState = WriteState.Abandoned;
+            writeState = WriteState.WriteFailed;
             buffered = 0;
             throw;
         }
@@ -406,7 +417,7 @@ public sealed class OperatorOutputStream : Stream
     private void ThrowIfNotWritable()
     {
         ThrowIfTerminated();
-        if (writeState == WriteState.Abandoned)
+        if (writeState != WriteState.Open)
         {
             throw new InvalidOperationException(
                 "The stream no longer accepts writes after a failed flush, close, or abort.");
@@ -429,9 +440,15 @@ public sealed class OperatorOutputStream : Stream
 
     /// <summary>
     /// Releases the stream. For an open stream, disposal first completes the
-    /// write as <see cref="Complete"/> does. After abort or a failed flush or
-    /// close, disposal releases the handle without committing the write.
+    /// write as <see cref="Complete"/> does. After a failed or canceled write,
+    /// disposal asks the backend to clean up the unfinished write.
     /// </summary>
+    /// <remarks>
+    /// Disposal does not report cleanup errors, and it does not wait for the
+    /// cleanup of a canceled write. Call <see cref="Abort"/> to observe the
+    /// result. Disposal does not clean up after a failed close, since the service
+    /// may have committed the object.
+    /// </remarks>
     /// <exception cref="OpenDALException">
     /// Completing the write fails. The stream is released anyway. A failure that
     /// an earlier call already reported is not thrown again.
@@ -449,16 +466,44 @@ public sealed class OperatorOutputStream : Stream
             }
             finally
             {
-                buffered = 0;
-                disposed = true;
                 if (disposing)
                 {
+                    CleanUpUnfinishedWrite();
                     handle.Dispose();
                 }
+
+                buffered = 0;
+                disposed = true;
             }
         }
 
         base.Dispose(disposing);
+    }
+
+    private void CleanUpUnfinishedWrite()
+    {
+        if (writeState == WriteState.WriteFailed)
+        {
+            try
+            {
+                Abort();
+            }
+            catch (OpenDALException)
+            {
+                // The write error matters to the caller and was already reported.
+            }
+        }
+        else if (writeState == WriteState.WriteCanceled)
+        {
+            // The abort waits for the pending native write, so do not block on it.
+            // No state uses context 0, so the callback only releases the result.
+            unsafe
+            {
+                NativeMethods.operator_output_stream_abort_async(handle, &OnStreamWriteCompleted, 0).Release();
+            }
+
+            writeState = WriteState.Aborting;
+        }
     }
 
     /// <inheritdoc cref="Dispose(bool)" />
@@ -473,7 +518,19 @@ public sealed class OperatorOutputStream : Stream
         }
         finally
         {
-            // The stream is no longer open, so this only releases the handle.
+            if (!disposed && writeState == WriteState.WriteFailed)
+            {
+                try
+                {
+                    await AbortAsync().ConfigureAwait(false);
+                }
+                catch (OpenDALException)
+                {
+                    // The write error matters to the caller and was already reported.
+                }
+            }
+
+            // The stream is no longer open, so this does not block on I/O.
             Dispose();
             GC.SuppressFinalize(this);
         }

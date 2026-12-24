@@ -5,9 +5,7 @@
 A panic in native code now throws `OpenDALPanicException`, a subclass of
 `OpenDALException` whose `Code` is `ErrorCode.Unexpected`. Release builds
 previously terminated the process. A stream that hits a panic rejects further
-reads and writes, and disposing it does not commit the write. Call `Abort` or
-`AbortAsync` on a failed write stream to let the service clean up the parts
-already uploaded.
+reads and writes, and disposing it does not commit the write.
 
 If you catch this exception, dispose the operator and its streams and create new
 ones. Check the state of storage before retrying, since the failed operation may
@@ -23,6 +21,11 @@ already reported is not thrown again.
 Handle `OpenDALException` around the `using` block, or call `Complete` or
 `CompleteAsync` before disposal. To discard an unfinished write, call `Abort` or
 `AbortAsync`.
+
+After a failed or canceled write, disposal now also asks the service to clean up
+the unfinished upload. It sends no such request after a failed `Complete` or
+`CompleteAsync`, because the service may have committed the object. Call `Abort`
+or `AbortAsync` to clean up in that case.
 
 ## Full-file checksum metadata
 

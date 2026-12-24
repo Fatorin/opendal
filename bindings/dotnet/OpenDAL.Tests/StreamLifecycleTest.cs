@@ -359,6 +359,120 @@ public sealed class StreamLifecycleTest
         Assert.False(op.Exists(path));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task OutputStream_DisposeCleansUpFailedWrite(bool useAsync, bool failBeforeDispose)
+    {
+        using var files = new StagedFiles();
+        using var throttled = files.Op.WithLayer(new ThrottleLayer(bandwidth: 4, burst: 4));
+
+        var output = throttled.OpenWriteStream(StagedFiles.Path, bufferSize: 16);
+        output.Write("part"u8);
+        output.Flush();
+        Assert.Single(files.Staged);
+
+        // This tail exceeds the throttle burst, so flushing it fails.
+        output.Write("too large"u8);
+        if (failBeforeDispose)
+        {
+            Assert.Throws<OpenDALException>(output.Flush);
+            if (useAsync)
+            {
+                await output.DisposeAsync();
+            }
+            else
+            {
+                output.Dispose();
+            }
+        }
+        else
+        {
+            var error = await DisposeAndCatch(output, useAsync);
+            Assert.Equal(ErrorCode.RateLimited, error.Code);
+        }
+
+        Assert.Empty(files.Staged);
+        Assert.Equal(StagedFiles.Committed, files.Op.Read(StagedFiles.Path));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OutputStream_DisposeCleansUpCanceledWriteWithoutWaiting(bool useAsync)
+    {
+        using var files = new StagedFiles();
+        using var throttled = files.Op.WithLayer(new ThrottleLayer(bandwidth: 1, burst: 4));
+
+        var output = throttled.OpenWriteStream(StagedFiles.Path, bufferSize: 16);
+        await output.WriteAsync(new byte[4], CT);
+        await output.FlushAsync(CT);
+
+        // The burst is used up, so the throttle holds this native write for seconds.
+        await output.WriteAsync(new byte[4], CT);
+        using var cancelCts = CancellationTokenSource.CreateLinkedTokenSource(CT);
+        var flush = output.FlushAsync(cancelCts.Token);
+        cancelCts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => flush);
+
+        if (useAsync)
+        {
+            await output.DisposeAsync();
+        }
+        else
+        {
+            output.Dispose();
+        }
+
+        // The abort runs after the pending native write, so the file is still there.
+        Assert.Single(files.Staged);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(CT);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        while (files.Staged.Any())
+        {
+            await Task.Delay(50, timeout.Token);
+        }
+
+        Assert.Equal(StagedFiles.Committed, files.Op.Read(StagedFiles.Path));
+    }
+
+    /// <summary>
+    /// A file system operator that stages writes in a visible directory, with
+    /// one committed file.
+    /// </summary>
+    private sealed class StagedFiles : IDisposable
+    {
+        public const string Path = "target.txt";
+
+        public static readonly byte[] Committed = "previous contents"u8.ToArray();
+
+        private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("opendal-staged-");
+        private readonly DirectoryInfo staging;
+
+        public StagedFiles()
+        {
+            staging = root.CreateSubdirectory("staging");
+            Op = new Operator("fs", new Dictionary<string, string>
+            {
+                ["root"] = root.CreateSubdirectory("storage").FullName,
+                ["atomic_write_dir"] = staging.FullName,
+            });
+            Op.Write(Path, Committed);
+        }
+
+        public Operator Op { get; }
+
+        public IEnumerable<FileInfo> Staged => staging.EnumerateFiles();
+
+        public void Dispose()
+        {
+            Op.Dispose();
+            root.Delete(recursive: true);
+        }
+    }
+
     private static async Task<OpenDALException> DisposeAndCatch(OperatorOutputStream output, bool useAsync)
     {
         return useAsync
