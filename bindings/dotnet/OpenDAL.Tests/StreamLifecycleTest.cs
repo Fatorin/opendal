@@ -253,7 +253,7 @@ public sealed class StreamLifecycleTest
     public async Task OutputStream_CanceledCompleteAsync_PoisonsStreamAndDoesNotCommitOnDisposeAsync()
     {
         using var baseOp = new Operator("memory");
-        using var throttled = baseOp.WithLayer(new ThrottleLayer(bandwidth: 1, burst: 4));
+        using var throttled = baseOp.WithLayer(new ThrottleLayer(bandwidth: 4, burst: 4));
 
         var output = throttled.OpenWriteStream("canceled-complete-async", bufferSize: 16);
         try

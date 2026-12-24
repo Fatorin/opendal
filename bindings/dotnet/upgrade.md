@@ -11,6 +11,18 @@ The tuple is `null` when the service does not report a full-file checksum.
 Rebuild and deploy the managed assembly and native library together: the
 native metadata payload now includes checksum fields.
 
+## Write stream disposal
+
+Disposing an open `OperatorOutputStream` still commits the write, but now throws
+if that fails. The error was discarded before, so a write could be lost without
+notice. Call `Complete` or `CompleteAsync` to handle the error where the write
+ends.
+
+If a call failed, was canceled, or is still running, disposal now aborts the write
+and waits until the service has cleaned up. It could previously commit missing or
+repeated bytes. A canceled token ends the whole write, even if it was canceled
+before the call.
+
 ## Capabilities and storage hints
 
 Read `op.Info.Hints.Shared` in place of `op.Info.Capability.Shared`.

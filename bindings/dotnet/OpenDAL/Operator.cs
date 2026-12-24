@@ -1634,7 +1634,8 @@ public partial class Operator : SafeHandle
     }
 
     /// <summary>
-    /// Opens a write stream for the specified path.
+    /// Opens a write stream for the specified path. Disposing the stream commits the
+    /// write and throws if that fails.
     /// </summary>
     /// <param name="path">Target path in the configured backend.</param>
     /// <param name="options">Optional write options.</param>

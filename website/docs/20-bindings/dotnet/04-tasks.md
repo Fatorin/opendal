@@ -116,8 +116,7 @@ reader.CopyTo(ms);
 ## Stream a large upload
 
 `OpenWriteStream` returns an `OperatorOutputStream`. Write incrementally, then
-call `CompleteAsync` (or `Complete`) to flush, close the native writer, and
-surface any write error — an error raised during plain disposal is lost:
+call `CompleteAsync` (or `Complete`) to flush and commit the object:
 
 ```csharp
 using System.Text;
@@ -129,6 +128,41 @@ await using (var writer = op.OpenWriteStream("big.bin"))
     await writer.CompleteAsync();
 }
 ```
+
+Disposing an open stream also commits it, and throws if that fails. If the source
+of a copy fails, the write stream is still open, so abort it first. Otherwise,
+disposal would commit the bytes written so far:
+
+```csharp
+await using var source = File.OpenRead("local.bin");
+await using var writer = op.OpenWriteStream("remote.bin");
+try
+{
+    await source.CopyToAsync(writer, cancellationToken);
+    await writer.CompleteAsync(cancellationToken);
+}
+catch when (writer.CanWrite)
+{
+    try
+    {
+        await writer.AbortAsync();
+    }
+    catch (OpenDALException)
+    {
+        // Not every service supports abort. Keep the original error.
+    }
+
+    throw;
+}
+```
+
+`CanWrite` is `false` once a call on the write stream failed or was canceled.
+Disposal then aborts the write. A service that writes in place, such as `fs`
+without `atomic_write_dir`, can still keep partial data at the path.
+
+Disposal does not abort once the commit has started, because the service may have
+stored the object. If `CompleteAsync` fails, check the object and call `AbortAsync`
+to remove an unfinished upload.
 
 `OpenWriteStream` also accepts a `bufferSize` argument that controls how much is
 buffered before flushing to the backend.
