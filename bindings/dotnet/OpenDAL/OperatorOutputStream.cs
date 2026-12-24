@@ -54,9 +54,10 @@ internal sealed class OutputStreamHandle : SafeHandle
 /// abort errors. It does not abort once the commit has started, because the
 /// service may have stored the object.
 /// <para>
-/// The stream is not thread-safe. The exception is that it can be disposed while an
-/// asynchronous call still runs, for example after a timeout. Disposal then waits
-/// for that call.
+/// Calls that overlap run one after another. Disposal and <see cref="Abort"/> do not
+/// wait for their turn. If an asynchronous call still runs, for example after a
+/// timeout, they end the write once that call has stopped. That call and all waiting
+/// ones then throw.
 /// </para>
 /// </remarks>
 public sealed class OperatorOutputStream : Stream
@@ -81,11 +82,15 @@ public sealed class OperatorOutputStream : Stream
 
     private readonly OutputStreamHandle handle;
     private readonly byte[] buffer;
-    private int buffered;
 
-    // Guards the fields below. A caller that stops waiting for a call, for example
-    // after a timeout, can dispose the stream while the call still runs.
+    // Lets one call run at a time. Disposal and abort bypass it, so that they can end
+    // a write whose caller stopped waiting, for example after a timeout.
+    private readonly SemaphoreSlim turn = new(1, 1);
+
+    // Guards the fields below. While the write is incomplete, the buffer belongs to
+    // the call that has the turn.
     private readonly object stateLock = new();
+    private int buffered;
     private WriteState writeState;
     private bool disposed;
     private Task closing = Task.CompletedTask;
@@ -112,7 +117,19 @@ public sealed class OperatorOutputStream : Stream
 
     public override bool CanSeek => false;
 
-    public override bool CanWrite => !disposed && writeState == WriteState.Open;
+    public override bool CanWrite
+    {
+        get
+        {
+            lock (stateLock)
+            {
+                // The write is also incomplete after a failed call, but such a call has
+                // given up its turn.
+                var running = writeState == WriteState.Incomplete && turn.CurrentCount == 0;
+                return !disposed && (writeState == WriteState.Open || running);
+            }
+        }
+    }
 
     public override long Length => throw new NotSupportedException();
 
@@ -135,21 +152,29 @@ public sealed class OperatorOutputStream : Stream
             return;
         }
 
-        BeginCall();
-        while (!source.IsEmpty)
+        turn.Wait();
+        try
         {
-            if (buffered == buffer.Length)
+            BeginCall();
+            while (!source.IsEmpty)
             {
-                FlushBuffered();
+                if (buffered == buffer.Length)
+                {
+                    FlushBuffered();
+                }
+
+                var take = Math.Min(buffer.Length - buffered, source.Length);
+                source[..take].CopyTo(buffer.AsSpan(buffered));
+                buffered += take;
+                source = source[take..];
             }
 
-            var take = Math.Min(buffer.Length - buffered, source.Length);
-            source[..take].CopyTo(buffer.AsSpan(buffered));
-            buffered += take;
-            source = source[take..];
+            EndCall();
         }
-
-        EndCall();
+        finally
+        {
+            turn.Release();
+        }
     }
 
     public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
@@ -171,22 +196,30 @@ public sealed class OperatorOutputStream : Stream
             return;
         }
 
-        BeginCall();
-        cancellationToken.ThrowIfCancellationRequested();
-        while (!source.IsEmpty)
+        await turn.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
         {
-            if (buffered == buffer.Length)
+            BeginCall();
+            cancellationToken.ThrowIfCancellationRequested();
+            while (!source.IsEmpty)
             {
-                await FlushBufferedAsync(cancellationToken).ConfigureAwait(false);
+                if (buffered == buffer.Length)
+                {
+                    await FlushBufferedAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                var take = Math.Min(buffer.Length - buffered, source.Length);
+                source.Span[..take].CopyTo(buffer.AsSpan(buffered));
+                buffered += take;
+                source = source[take..];
             }
 
-            var take = Math.Min(buffer.Length - buffered, source.Length);
-            source.Span[..take].CopyTo(buffer.AsSpan(buffered));
-            buffered += take;
-            source = source[take..];
+            EndCall();
         }
-
-        EndCall();
+        finally
+        {
+            turn.Release();
+        }
     }
 
     /// <summary>
@@ -199,10 +232,18 @@ public sealed class OperatorOutputStream : Stream
     /// </remarks>
     public override void Flush()
     {
-        BeginCall();
-        FlushBuffered();
-        Operator.ThrowIfErrorAndRelease(NativeMethods.operator_output_stream_flush(handle));
-        EndCall();
+        turn.Wait();
+        try
+        {
+            BeginCall();
+            FlushBuffered();
+            Operator.ThrowIfErrorAndRelease(NativeMethods.operator_output_stream_flush(handle));
+            EndCall();
+        }
+        finally
+        {
+            turn.Release();
+        }
     }
 
     /// <inheritdoc cref="Flush" />
@@ -210,11 +251,19 @@ public sealed class OperatorOutputStream : Stream
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is canceled.</exception>
     public override async Task FlushAsync(CancellationToken cancellationToken)
     {
-        BeginCall();
-        cancellationToken.ThrowIfCancellationRequested();
-        await FlushBufferedAsync(cancellationToken).ConfigureAwait(false);
-        Operator.ThrowIfErrorAndRelease(NativeMethods.operator_output_stream_flush(handle));
-        EndCall();
+        await turn.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            BeginCall();
+            cancellationToken.ThrowIfCancellationRequested();
+            await FlushBufferedAsync(cancellationToken).ConfigureAwait(false);
+            Operator.ThrowIfErrorAndRelease(NativeMethods.operator_output_stream_flush(handle));
+            EndCall();
+        }
+        finally
+        {
+            turn.Release();
+        }
     }
 
     /// <summary>
@@ -232,8 +281,16 @@ public sealed class OperatorOutputStream : Stream
     /// <exception cref="OpenDALException">Native write or close fails.</exception>
     public void Complete()
     {
-        BeginCall();
-        CompleteCore();
+        turn.Wait();
+        try
+        {
+            BeginCall();
+            CompleteCore();
+        }
+        finally
+        {
+            turn.Release();
+        }
     }
 
     /// <inheritdoc cref="Complete" />
@@ -244,8 +301,16 @@ public sealed class OperatorOutputStream : Stream
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is canceled.</exception>
     public async Task CompleteAsync(CancellationToken cancellationToken = default)
     {
-        BeginCall();
-        await CompleteCoreAsync(cancellationToken).ConfigureAwait(false);
+        await turn.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            BeginCall();
+            await CompleteCoreAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            turn.Release();
+        }
     }
 
     private void CompleteCore()
@@ -409,20 +474,22 @@ public sealed class OperatorOutputStream : Stream
     }
 
     /// <summary>
-    /// Buffers bytes that fit. This cannot fail halfway, so it is not a call that
-    /// can leave the write incomplete.
+    /// Buffers bytes that fit if no call is running. This cannot fail halfway, so it
+    /// needs no turn and never leaves the write incomplete.
     /// </summary>
     private bool TryBuffer(ReadOnlySpan<byte> source)
     {
-        ThrowIfNotWritable();
-        if (source.Length > buffer.Length - buffered)
+        lock (stateLock)
         {
-            return false;
-        }
+            if (disposed || writeState != WriteState.Open || source.Length > buffer.Length - buffered)
+            {
+                return false;
+            }
 
-        source.CopyTo(buffer.AsSpan(buffered));
-        buffered += source.Length;
-        return true;
+            source.CopyTo(buffer.AsSpan(buffered));
+            buffered += source.Length;
+            return true;
+        }
     }
 
     private void BeginCall()
@@ -467,7 +534,7 @@ public sealed class OperatorOutputStream : Stream
         if (writeState != WriteState.Open)
         {
             throw new InvalidOperationException(
-                "The stream no longer accepts writes after a failed or canceled call, or another call is still running.");
+                "The stream no longer accepts writes after a failed or canceled call.");
         }
     }
 

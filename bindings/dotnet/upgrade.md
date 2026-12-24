@@ -23,6 +23,9 @@ and waits until the service has cleaned up. It could previously commit missing o
 repeated bytes. A canceled token ends the whole write, even if it was canceled
 before the call.
 
+Overlapping calls from several threads now run one after another. They could
+previously overwrite each other's bytes without an error.
+
 ## Capabilities and storage hints
 
 Read `op.Info.Hints.Shared` in place of `op.Info.Capability.Shared`.

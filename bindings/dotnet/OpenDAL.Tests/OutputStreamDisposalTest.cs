@@ -172,11 +172,14 @@ public sealed class OutputStreamDisposalTest
             nameof(Stream.FlushAsync) => output.FlushAsync(CT),
             _ => output.CompleteAsync(CT),
         };
+        var waiting = output.WriteAsync("last"u8.ToArray(), CT).AsTask();
         Assert.False(running.IsCompleted);
+        Assert.True(output.CanWrite);
         await DisposeAsync(output, useAsync);
 
         files.AssertUnchanged();
         await Assert.ThrowsAnyAsync<Exception>(() => running);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => waiting);
         files.AssertUnchanged();
     }
 
@@ -246,6 +249,41 @@ public sealed class OutputStreamDisposalTest
             {
                 Assert.False(op.Exists(path));
             }
+        }
+    }
+
+    [Fact(Timeout = TestTimeout)]
+    public async Task OverlappingCalls_WaitForTheirTurnAndKeepEveryByte()
+    {
+        const int recordSize = 10, recordsPerWriter = 1000, writers = 6;
+        using var op = new Operator("memory");
+        for (var round = 0; round < 10; round++)
+        {
+            await using var output = op.OpenWriteStream("target", bufferSize: 64);
+            await Task.WhenAll(Enumerable.Range(0, writers).Select(writer => Task.Run(
+                async () =>
+                {
+                    var record = Enumerable.Repeat((byte)writer, recordSize).ToArray();
+                    for (var i = 0; i < recordsPerWriter; i++)
+                    {
+                        // Synchronous and asynchronous calls share one queue.
+                        if (writer % 2 == 0)
+                        {
+                            output.Write(record);
+                        }
+                        else
+                        {
+                            await output.WriteAsync(record, CT);
+                        }
+                    }
+                },
+                CT)));
+            await output.CompleteAsync(CT);
+
+            var records = op.Read("target").Chunk(recordSize).ToArray();
+            Assert.All(records, record => Assert.Single(record.Distinct()));
+            Assert.All(records.GroupBy(record => record[0]), group => Assert.Equal(recordsPerWriter, group.Count()));
+            Assert.Equal(writers * recordsPerWriter, records.Length);
         }
     }
 
