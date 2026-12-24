@@ -30,7 +30,7 @@ use std::ptr;
 use crate::chunk::OpendalChunk;
 use crate::error::OpenDALError;
 use crate::panic::{catch_panic, catch_release_panic};
-use crate::result::OpendalWriteResult;
+use crate::result::{OpendalSizeResult, OpendalWriteResult};
 use crate::utils::config_invalid_error;
 
 #[repr(C)]
@@ -76,15 +76,27 @@ impl OpendalReadBuffer {
 /// several chunks, so this walks them and writes each one directly into the
 /// destination; that is the only copy a read performs. An offset at or past
 /// the end of the payload writes nothing.
-///
-/// This does not catch panics. The caller treats 0 as the end of the payload,
-/// so returning it for a panic would truncate the read; aborting is safer.
 /// # Safety
 ///
 /// - `handle` must be null or come from `OpendalReadBuffer::from_buffer`.
 /// - `dest` must be valid for writes of `dest_len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn read_buffer_copy_to(
+    handle: *const c_void,
+    src_offset: usize,
+    dest: *mut u8,
+    dest_len: usize,
+) -> OpendalSizeResult {
+    match catch_panic(|| {
+        // SAFETY: forwards this function's own contract.
+        Ok(unsafe { read_buffer_copy_to_inner(handle, src_offset, dest, dest_len) })
+    }) {
+        Ok(written) => OpendalSizeResult::ok(written),
+        Err(error) => OpendalSizeResult::from_error(error),
+    }
+}
+
+unsafe fn read_buffer_copy_to_inner(
     handle: *const c_void,
     src_offset: usize,
     dest: *mut u8,
@@ -124,14 +136,26 @@ pub unsafe extern "C" fn read_buffer_copy_to(
 /// Fills `out` with up to `cap` descriptors and returns the total number of
 /// chunks; call with `cap` 0 first to size the array. Descriptor pointers
 /// stay valid until the owning handle is released.
-///
-/// This does not catch panics, for the same reason as [`read_buffer_copy_to`].
 /// # Safety
 ///
 /// - `handle` must be null or come from `OpendalReadBuffer::from_buffer`.
 /// - When `cap > 0`, `out` must be valid for writes of `cap` descriptors.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn read_buffer_chunks(
+    handle: *const c_void,
+    out: *mut OpendalChunk,
+    cap: usize,
+) -> OpendalSizeResult {
+    match catch_panic(|| {
+        // SAFETY: forwards this function's own contract.
+        Ok(unsafe { read_buffer_chunks_inner(handle, out, cap) })
+    }) {
+        Ok(count) => OpendalSizeResult::ok(count),
+        Err(error) => OpendalSizeResult::from_error(error),
+    }
+}
+
+unsafe fn read_buffer_chunks_inner(
     handle: *const c_void,
     out: *mut OpendalChunk,
     cap: usize,
@@ -414,7 +438,8 @@ mod tests {
     fn copy_at(buffer: &opendal::Buffer, src_offset: usize, dest: &mut [u8]) -> usize {
         let owned = OpendalReadBuffer::from_buffer(buffer.clone());
         let written =
-            unsafe { read_buffer_copy_to(owned.handle, src_offset, dest.as_mut_ptr(), dest.len()) };
+            unsafe { read_buffer_copy_to(owned.handle, src_offset, dest.as_mut_ptr(), dest.len()) }
+                .value;
         unsafe { read_buffer_free(owned.handle) };
         written
     }
@@ -477,7 +502,7 @@ mod tests {
         let owned = OpendalReadBuffer::from_buffer(split_buffer());
 
         // Sizing call: no output array, just the count.
-        let count = unsafe { read_buffer_chunks(owned.handle, std::ptr::null_mut(), 0) };
+        let count = unsafe { read_buffer_chunks(owned.handle, std::ptr::null_mut(), 0) }.value;
         assert_eq!(count, 3);
 
         let mut chunks = vec![
@@ -494,7 +519,8 @@ mod tests {
                 len: 0,
             },
         ];
-        let filled = unsafe { read_buffer_chunks(owned.handle, chunks.as_mut_ptr(), chunks.len()) };
+        let filled =
+            unsafe { read_buffer_chunks(owned.handle, chunks.as_mut_ptr(), chunks.len()) }.value;
         assert_eq!(filled, 3);
 
         let collected: Vec<u8> = chunks

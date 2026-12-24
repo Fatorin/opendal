@@ -59,6 +59,15 @@ pub struct OpendalBoolResult {
 }
 
 #[repr(C)]
+/// Result for operations returning a byte or element count.
+///
+/// The error message is released by `opendal_error_release`.
+pub struct OpendalSizeResult {
+    pub value: usize,
+    pub error: OpenDALError,
+}
+
+#[repr(C)]
 /// Result for operations returning an operator handle pointer.
 pub struct OpendalOperatorResult {
     pub ptr: *mut c_void,
@@ -161,6 +170,12 @@ define_result!(OpendalResult);
 define_result!(
     OpendalBoolResult,
     field = value: u8,
+    error_value = 0
+);
+
+define_result!(
+    OpendalSizeResult,
+    field = value: usize,
     error_value = 0
 );
 

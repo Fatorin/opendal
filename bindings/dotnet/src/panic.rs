@@ -78,8 +78,8 @@ fn panic_error(payload: &(dyn Any + Send)) -> OpenDALError {
 /// An async mutex that rejects further use once a holder has panicked.
 ///
 /// A panic can leave a writer, reader, or lister partway through an operation.
-/// Continuing from there could commit a truncated object or skip data, so every
-/// later call fails instead.
+/// Continuing from there could commit a truncated object or skip data, so later
+/// calls fail instead. Only an abort may still run.
 pub struct PoisonMutex<T> {
     inner: Mutex<T>,
     poisoned: AtomicBool,
@@ -94,7 +94,7 @@ impl<T> PoisonMutex<T> {
     }
 
     pub async fn lock(&self) -> Result<PoisonGuard<'_, T>, OpenDALError> {
-        let guard = self.inner.lock().await;
+        let guard = self.lock_for_abort().await;
         // The mutex orders this load after the store in `PoisonGuard::drop`.
         if self.poisoned.load(Ordering::Relaxed) {
             return Err(OpenDALError::from_error(
@@ -103,10 +103,18 @@ impl<T> PoisonMutex<T> {
             ));
         }
 
-        Ok(PoisonGuard {
-            guard,
+        Ok(guard)
+    }
+
+    /// Lock even after a panic, for aborting only.
+    ///
+    /// Abort discards the write, so it cannot commit what the panic left
+    /// behind, and it lets the backend clean up the parts already uploaded.
+    pub async fn lock_for_abort(&self) -> PoisonGuard<'_, T> {
+        PoisonGuard {
+            guard: self.inner.lock().await,
             poisoned: &self.poisoned,
-        })
+        }
     }
 }
 

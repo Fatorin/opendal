@@ -2147,7 +2147,7 @@ fn operator_output_stream_abort_inner(stream: *mut c_void) -> Result<(), OpenDAL
     let stream = require_output_stream(stream)?;
     let inner = stream.inner.clone();
     stream.executor.block_on(async move {
-        let mut writer = inner.lock().await?;
+        let mut writer = inner.lock_for_abort().await;
         writer
             .abort()
             .await
@@ -2185,7 +2185,7 @@ fn operator_output_stream_abort_async_inner(
     let inner = stream.inner.clone();
     stream.executor.spawn(async move {
         let result = catch_panic_async(async {
-            let mut writer = inner.lock().await?;
+            let mut writer = inner.lock_for_abort().await;
             writer
                 .abort()
                 .await
@@ -3008,7 +3008,8 @@ mod tests {
             if !bytes.is_empty() {
                 let copied = unsafe {
                     read_buffer_copy_to(result.buffer.handle, 0, bytes.as_mut_ptr(), bytes.len())
-                };
+                }
+                .value;
                 bytes.truncate(copied);
             }
             Ok(bytes)
@@ -3475,7 +3476,9 @@ mod tests {
             "panic during write",
         );
         assert_unexpected(operator_output_stream_close(stream.ptr).error, "unusable");
-        assert_unexpected(operator_output_stream_abort(stream.ptr).error, "unusable");
+        // Abort still reaches the backend for cleanup and leaves the stream unusable.
+        assert_eq!(operator_output_stream_abort(stream.ptr).error.has_error, 0);
+        assert_unexpected(operator_output_stream_close(stream.ptr).error, "unusable");
 
         let exists = operator_exists(op_ptr, path.as_ptr());
         assert_eq!((exists.error.has_error, exists.value), (0, 0));

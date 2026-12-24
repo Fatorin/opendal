@@ -177,7 +177,7 @@ public sealed class NativePanicTest
     }
 
     [Fact]
-    public async Task PanickedWriteStream_DisposeDoesNotCommit()
+    public async Task PanickedWriteStream_CanAbortAndNeverCommits()
     {
         using var op = CreatePanickingOperator(out var inner);
         using var _ = inner;
@@ -186,16 +186,25 @@ public sealed class NativePanicTest
         {
             stream.WriteByte(1);
             Assert.Throws<OpenDALException>(stream.Flush);
+            stream.Abort();
         }
 
         await using (var stream = op.OpenWriteStream("panic-async"))
         {
             await stream.WriteAsync(new byte[1], CT);
             await Assert.ThrowsAsync<OpenDALException>(() => stream.FlushAsync(CT));
+            await stream.AbortAsync();
+        }
+
+        using (var stream = op.OpenWriteStream("panic-dispose"))
+        {
+            stream.WriteByte(1);
+            Assert.Throws<OpenDALException>(stream.Flush);
         }
 
         Assert.False(inner.Exists("panic-sync"));
         Assert.False(inner.Exists("panic-async"));
+        Assert.False(inner.Exists("panic-dispose"));
     }
 
     [Fact]
