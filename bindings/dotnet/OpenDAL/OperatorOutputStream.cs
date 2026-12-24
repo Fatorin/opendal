@@ -181,10 +181,10 @@ public sealed class OperatorOutputStream : Stream
     /// content.
     /// </summary>
     /// <remarks>
-    /// Errors surface here, so prefer completing explicitly over relying on
-    /// disposal, which can only close best-effort. After completion the
-    /// stream rejects further writes and disposal just releases native
-    /// resources.
+    /// Prefer completing explicitly over relying on disposal: if this fails, the
+    /// stream can still <see cref="Abort"/> to clean up the unfinished write.
+    /// After completion the stream rejects further writes and disposal just
+    /// releases native resources.
     /// </remarks>
     /// <exception cref="ObjectDisposedException">The stream has been disposed.</exception>
     /// <exception cref="InvalidOperationException">The stream no longer accepts writes.</exception>
@@ -428,11 +428,14 @@ public sealed class OperatorOutputStream : Stream
     }
 
     /// <summary>
-    /// Releases the stream. For an open stream, disposal closes the write
-    /// best-effort. Call <see cref="Complete"/> or <see cref="CompleteAsync"/>
-    /// to observe close errors. After abort or a failed flush or close,
-    /// disposal releases the handle without committing the write.
+    /// Releases the stream. For an open stream, disposal first completes the
+    /// write as <see cref="Complete"/> does. After abort or a failed flush or
+    /// close, disposal releases the handle without committing the write.
     /// </summary>
+    /// <exception cref="OpenDALException">
+    /// Completing the write fails. The stream is released anyway. A failure that
+    /// an earlier call already reported is not thrown again.
+    /// </exception>
     protected override void Dispose(bool disposing)
     {
         if (!disposed)
@@ -441,14 +444,8 @@ public sealed class OperatorOutputStream : Stream
             {
                 if (disposing && writeState == WriteState.Open)
                 {
-                    FlushBuffered();
-                    var close = NativeMethods.operator_output_stream_close(handle);
-                    Operator.ThrowIfErrorAndRelease(close);
+                    Complete();
                 }
-            }
-            catch
-            {
-                // Best-effort close only; Complete() is the throwing path.
             }
             finally
             {
@@ -467,19 +464,18 @@ public sealed class OperatorOutputStream : Stream
     /// <inheritdoc cref="Dispose(bool)" />
     public override async ValueTask DisposeAsync()
     {
-        if (!disposed && writeState == WriteState.Open)
+        try
         {
-            try
+            if (!disposed && writeState == WriteState.Open)
             {
                 await CompleteAsync().ConfigureAwait(false);
             }
-            catch
-            {
-                // Best-effort close only; CompleteAsync() is the throwing path.
-            }
         }
-
-        Dispose();
-        GC.SuppressFinalize(this);
+        finally
+        {
+            // The stream is no longer open, so this only releases the handle.
+            Dispose();
+            GC.SuppressFinalize(this);
+        }
     }
 }

@@ -117,7 +117,7 @@ reader.CopyTo(ms);
 
 `OpenWriteStream` returns an `OperatorOutputStream`. Write incrementally, then
 call `CompleteAsync` (or `Complete`) to flush, close the native writer, and
-surface any write error — an error raised during plain disposal is lost:
+surface any write error:
 
 ```csharp
 using System.Text;
@@ -129,6 +129,11 @@ await using (var writer = op.OpenWriteStream("big.bin"))
     await writer.CompleteAsync();
 }
 ```
+
+Disposing an open stream also completes the write and throws if that fails. If
+you fail to produce the data, call `AbortAsync` (or `Abort`) first, since
+disposal would commit the bytes written so far. Abort also lets the service clean
+up after a failed write or `CompleteAsync`.
 
 `OpenWriteStream` also accepts a `bufferSize` argument that controls how much is
 buffered before flushing to the backend.

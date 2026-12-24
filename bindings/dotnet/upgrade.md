@@ -13,6 +13,17 @@ If you catch this exception, dispose the operator and its streams and create new
 ones. Check the state of storage before retrying, since the failed operation may
 have already made changes.
 
+## Write stream disposal
+
+Disposing an open `OperatorOutputStream` now throws when completing the write
+fails. `Dispose` and `DisposeAsync` previously discarded the error, so a write
+could be lost without notice. A failure that `Write`, `Flush`, or `Complete`
+already reported is not thrown again.
+
+Handle `OpenDALException` around the `using` block, or call `Complete` or
+`CompleteAsync` before disposal. To discard an unfinished write, call `Abort` or
+`AbortAsync`.
+
 ## Full-file checksum metadata
 
 `Metadata.Checksum` returns an optional `(string Algorithm, byte[] Value)`

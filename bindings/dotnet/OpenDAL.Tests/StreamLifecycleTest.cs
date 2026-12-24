@@ -318,6 +318,55 @@ public sealed class StreamLifecycleTest
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OutputStream_DisposeReportsFailedCloseOnce(bool useAsync)
+    {
+        using var op = new Operator("memory");
+        const string path = "failed-close-on-dispose";
+        var committed = new byte[] { 1, 2, 3 };
+        op.Write(path, committed);
+
+        // The memory backend checks IfNotExists on close, so the write succeeds.
+        var output = op.OpenWriteStream(path, new WriteOptions { IfNotExists = true });
+        output.Write(new byte[32]);
+
+        var error = await DisposeAndCatch(output, useAsync);
+
+        Assert.Equal(ErrorCode.ConditionNotMatch, error.Code);
+        Assert.Equal(committed, op.Read(path));
+        Assert.Throws<ObjectDisposedException>(output.Abort);
+        output.Dispose();
+        await output.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OutputStream_DisposeReportsFailedFlushAndDoesNotCommit(bool useAsync)
+    {
+        using var op = new Operator("memory");
+        using var throttled = op.WithLayer(new ThrottleLayer(bandwidth: 4, burst: 4));
+        const string path = "failed-flush-on-dispose";
+
+        // 8 bytes exceed the burst, but stay in the managed buffer until disposal.
+        var output = throttled.OpenWriteStream(path, bufferSize: 16);
+        output.Write(new byte[8]);
+
+        var error = await DisposeAndCatch(output, useAsync);
+
+        Assert.Equal(ErrorCode.RateLimited, error.Code);
+        Assert.False(op.Exists(path));
+    }
+
+    private static async Task<OpenDALException> DisposeAndCatch(OperatorOutputStream output, bool useAsync)
+    {
+        return useAsync
+            ? await Assert.ThrowsAsync<OpenDALException>(async () => await output.DisposeAsync())
+            : Assert.Throws<OpenDALException>(output.Dispose);
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(true, true)]

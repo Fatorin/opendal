@@ -70,6 +70,11 @@ public sealed class NativePanicTest
             stream.WriteByte(1);
             stream.Flush();
         },
+        ["write (stream dispose)"] = op =>
+        {
+            using var stream = op.OpenWriteStream("panic");
+            stream.WriteByte(1);
+        },
         ["close (stream)"] = op =>
         {
             using var stream = op.OpenWriteStream("panic");
@@ -120,6 +125,11 @@ public sealed class NativePanicTest
             using var stream = op.OpenWriteStream("panic");
             await stream.WriteAsync(new byte[1]);
             await stream.FlushAsync();
+        },
+        ["write (stream dispose)"] = async op =>
+        {
+            await using var stream = op.OpenWriteStream("panic");
+            stream.WriteByte(1);
         },
         ["close (stream)"] = async op =>
         {
